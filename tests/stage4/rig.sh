@@ -26,6 +26,8 @@
 #   RFED_OLD today's node: an RFed-rust build of rfed
 #   BRIDGE   push-new-form's apns_bridge
 #   BRIDGE_DIR  a folder with the bridge's bridge.conf, identity and key.p8
+#   FCM_BRIDGE  push-new-form's fcm_bridge, started too when FCM_BRIDGE_DIR (its
+#               bridge.conf, identity and account.json) is there
 setopt nonomatch
 PORT=${PORT:-47305}
 PY=${PY:-$HOME/Offline/Reticulum/.venv/bin/python}
@@ -34,6 +36,8 @@ RFED_PY=${RFED_PY:-$HOME/Offline/Reticulum/RFed-python}
 RFED_OLD=${RFED_OLD:-$HOME/Offline/side-by-side-ws/node/RFed-rust/target/release/rfed}
 BRIDGE=${BRIDGE:-$HOME/Offline/Reticulum/push-build/RFed-rust/target/release/apns_bridge}
 BRIDGE_DIR=${BRIDGE_DIR:-$HOME/Offline/apps-new-protocol/s4w/bridge}
+FCM_BRIDGE=${FCM_BRIDGE:-$HOME/Offline/Reticulum/push-build/RFed-rust/target/release/fcm_bridge}
+FCM_BRIDGE_DIR=${FCM_BRIDGE_DIR:-$HOME/Offline/apps-new-protocol/s4w/fcm-bridge}
 
 client() {  # a Reticulum config with one interface to the hub, transport off
   mkdir -p $1
@@ -130,12 +134,16 @@ CFG
   # The bridge, which reaches the hub on the same port.
   (cd $BRIDGE_DIR && HTTPS_PROXY=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 NO_PROXY= \
      nohup $BRIDGE --config $BRIDGE_DIR/bridge.conf --debug > $RUN/bridge.log 2>&1 < /dev/null & echo $! > $RUN/bridge.pid)
+  if [ -f $FCM_BRIDGE_DIR/bridge.conf ]; then
+    (cd $FCM_BRIDGE_DIR && HTTPS_PROXY=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 NO_PROXY= \
+       nohup $FCM_BRIDGE --config $FCM_BRIDGE_DIR/bridge.conf --debug > $RUN/fcm-bridge.log 2>&1 < /dev/null & echo $! > $RUN/fcm-bridge.pid)
+  fi
   sleep 3
-  for p in hub old-node new-node bridge; do printf '%-9s pid %s %s\n' $p $(cat $RUN/$p.pid) "$(kill -0 $(cat $RUN/$p.pid) 2>/dev/null && echo runs || echo GONE)"; done
+  for p in hub old-node new-node bridge fcm-bridge; do [ -f $RUN/$p.pid ] && printf '%-10s pid %s %s\n' $p $(cat $RUN/$p.pid) "$(kill -0 $(cat $RUN/$p.pid) 2>/dev/null && echo runs || echo GONE)"; done
   ;;
 stop)
   RUN=$2
-  for p in bridge new-node old-node hub; do [ -f $RUN/$p.pid ] && kill $(cat $RUN/$p.pid) 2>/dev/null && echo "stopped $p"; done
+  for p in fcm-bridge bridge new-node old-node hub; do [ -f $RUN/$p.pid ] && kill $(cat $RUN/$p.pid) 2>/dev/null && echo "stopped $p"; done
   ;;
 *)
   sed -n '6,8p' $0

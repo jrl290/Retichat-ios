@@ -209,6 +209,14 @@ final class UserPreferences {
         set { defaults.set(newValue, forKey: "rfed_old_token_removed") }
     }
 
+    /// How many starts have sent the push token's old-form removal (RFed
+    /// §11.4, item 23): the first, and one more at the next start when it was
+    /// not proved; never a third.
+    var rfedOldTokenRemovalSends: Int {
+        get { defaults.integer(forKey: "rfed_old_token_removal_sends") }
+        set { defaults.set(newValue, forKey: "rfed_old_token_removal_sends") }
+    }
+
     /// The old-version node was told once to forget this device (RFed §11.4).
     var rfedOldNodeTold: Bool {
         get { defaults.bool(forKey: "rfed_old_node_told") }
