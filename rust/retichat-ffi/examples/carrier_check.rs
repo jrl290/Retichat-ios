@@ -16,6 +16,8 @@
 //!   OPEN                 the held link, with the hello       -> hello, status
 //!   CLOSE                close it and hold none               -> closed
 //!   ANNOUNCE             announce this client's lxmf.delivery -> announced
+//!   TERMS                wait until the node's lxmf.propagation announce,
+//!                        LXMF's terms there, is held      -> terms
 //!   SEND <dest> <text>   a PROPAGATED message: the router uploads it on the
 //!                        carrier                              -> state ..., sent
 //!   SYNC                 the router's message get on the carrier -> synced
@@ -128,6 +130,21 @@ fn main() {
                 say(json!({"event": "closed"}));
             }
             ["ANNOUNCE"] => say(json!({"event": "announced", "ok": client.announce().is_ok()})),
+            ["TERMS"] => {
+                // The router stamps an upload at the cost the node's
+                // lxmf.propagation announce gives, and fails a message whose
+                // cost it cannot learn in time, as LXMF does: an app waits for
+                // that announce before it uploads.
+                if !Transport::has_path(&propagation) {
+                    Transport::request_path(&propagation, None, None, None, None);
+                }
+                let deadline = Instant::now() + TEST_BOUND;
+                while rfed::heard_propagation(&node_identity).is_none() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                let terms = rfed::heard_propagation(&node_identity);
+                say(json!({"event": "terms", "ok": terms.is_some(), "asks": terms.map(|t| t.asks()), "cost": terms.map(|t| t.cost)}));
+            }
             ["SEND", dest, text @ ..] => {
                 let Some(dest) = rfed_app::unhex(dest).filter(|d| d.len() == 16) else {
                     say(json!({"event": "sent", "ok": false, "reason": "a destination of 32 hex"}));

@@ -188,6 +188,9 @@ def main():
         Y.wait(lambda e: e.get("event") == "closed", since)
         time.sleep(1.0)     # test pacing: the close reaches the node before the upload
 
+        since = X.send("TERMS")
+        terms = X.wait(lambda e: e.get("event") == "terms", since, bound=100)
+        check("8", "X learns LXMF's terms at the node from its lxmf.propagation announce", terms and terms.get("ok"), terms)
         since = X.send(f"SEND {Y.delivery} carried one")
         sent = X.wait(lambda e: e.get("event") == "sent", since, bound=120)
         check("8", "X's router uploads a PROPAGATED message on the carrier, and the node's [true] makes it SENT",
