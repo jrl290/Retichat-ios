@@ -10,19 +10,27 @@
 // What it covers
 // ──────────────
 // The `/channel/publish` request on rfed.link carries the post as a msgpack
-// bin (RFed-spec/Link.md: the payload is the legacy SEND packet's bytes). A
-// request's data is a msgpack value: Reticulum-rust hands a bin's bytes to
-// the handler and re-encodes anything else (link.rs, "if outer[2] is
-// Binary"). Until 2026-10-18 iOS sent the bare bytes, so they were read as
-// msgpack and rewritten: a channel hash starting 0x9a is a 10-element array,
-// its 0xd2 (int32) came back as 0xce (uint32), and rfed fanned the post out
-// to a channel nobody holds (staging, 2026-10-18 16:11).
+// bin. A request's data is a msgpack value: Reticulum-rust hands a bin's
+// bytes to the handler and re-encodes anything else (link.rs, "if outer[2]
+// is Binary"). Until 2026-10-18 iOS sent the bare bytes, so they were read
+// as msgpack and rewritten: a channel hash starting 0x9a is a 10-element
+// array, its 0xd2 (int32) came back as 0xce (uint32), and rfed fanned the
+// post out to a channel nobody holds (staging, 2026-10-18 16:11).
 //
-//   1. `msgpackBin` encodes every length: bin8, bin16 and bin32 (a post is
+// Since the move to RFed's version 3 (6f0ebd3) the request is
+// [channel, post, stamp] (RFed-spec-next RFed.md §4.2), and app-links makes
+// it from JSON (RfedProtocol.request, rfed_app::request): the channel and the
+// post go to it as hex, and rfed::channel_publish packs each as a bin
+// (app-links' requests_are_made_from_json_by_path checks that). The app sends
+// that data as it is made.
+//
+//   1. `msgpackBin` encodes every length: bin8, bin16 and bin32 (an upload is
 //      often over 255 bytes; the bin8-only helper trapped on UInt8(count)).
-//      A copy of the production helper in RfedChannelClient.swift: change
-//      them together.
-//   2. The publish request sends `Self.msgpackBin(payload)`.
+//      It still wraps the distro outbox's `/propagation/upload`
+//      (DistroOutboxRuntime). A copy of the production helper in
+//      RfedChannelClient.swift: change them together.
+//   2. The publish request is app-links', from the channel and the post as
+//      hex, and goes on the link unwrapped.
 
 import Foundation
 
@@ -71,9 +79,13 @@ check(b70k.prefix(5) == Data([0xc6, 0x00, 0x01, 0x11, 0x70]) && b70k.count == 70
 let hash = Data([0x9a, 0x5e, 0x1b, 0xed, 0x3d, 0x16, 0x82, 0xf2, 0x55, 0xf4, 0x11, 0xd2, 0x15, 0xc2, 0x23, 0x62])
 check(msgpackBin(hash).dropFirst(2) == hash, "the bin carries the channel hash unchanged")
 
-// 2. The publish request wraps its payload.
-let send = src.components(separatedBy: "path: \"/channel/publish\"").dropFirst().first?.prefix(120) ?? ""
-check(send.contains("payload: Self.msgpackBin(payload)"), "the /channel/publish request sends its payload as a msgpack bin")
+// 2. The publish request is app-links', sent as it is made.
+check(src.contains("RfedProtocol.request([\"path\": \"/channel/publish\", \"channel\": RfedProtocol.hex(channelPart),")
+          && src.contains("\"post\": RfedProtocol.hex(postPart), \"stamp\": stampValue])"),
+      "the /channel/publish request is made by app-links from the channel and the post")
+let send = src.components(separatedBy: "RfedLink.shared.request(nodeHex: channel.rfedNodeHash, path: \"/channel/publish\",").dropFirst().first?.prefix(120) ?? ""
+check(squash(String(send)).hasPrefix("payload:payload)") && !src.contains("payload: Self.msgpackBin(payload)"),
+      "the request's data goes on the link as app-links made it, not wrapped again")
 
 print(failures == 0 ? "ALL PASS" : "\(failures) FAILURE(S)")
 exit(failures == 0 ? 0 : 1)

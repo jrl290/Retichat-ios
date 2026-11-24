@@ -8,6 +8,13 @@
 // registers, a self-hosted one included (RFed-rust notify/rns.rs
 // remember_self_hosted_relay); the app did not host one.
 //
+// Since the move to RFed's version 3 (6f0ebd3; RFed-spec-next RFed.md §6.5):
+// the device hosts its wake address, `rfed.notify` under its alias (app-links
+// host_wake, which proves every packet that reaches it), and its relay with
+// no bridge is a row the home node's hello lists (§6.2); a wake is opened
+// with the alias to JSON (app-links open_wake), and the device acts only on
+// one that names its node (§6.3), collecting by the hello (RfedCollect).
+//
 // Run from the workspace root with:
 //
 //   swiftc -o /private/tmp/claude-501/mesh-wake \
@@ -15,8 +22,10 @@
 //     Retichat-ios/tests/MeshWakeTests.swift && \
 //     /private/tmp/claude-501/mesh-wake
 //
-// The rules are pure; the FFI, the registrar, the stack and the app
+// The rules are pure; the FFI, app-links, the registrar, the stack and the app
 // delegate are asserted on their source, like BluetoothRestorationTests.swift.
+// app-links is read beside Retichat-ios (../app-links), as retichat-ffi's
+// Cargo.toml finds it.
 
 import Foundation
 
@@ -44,54 +53,45 @@ func testWanted() {
 
 func hash(_ byte: UInt8) -> Data { Data(repeating: byte, count: 16) }
 
-/// msgpack as RFed's encode_wake_payload writes it: str keys, bin8 values.
-func key(_ s: String) -> Data { Data([0xa0 | UInt8(s.utf8.count)]) + Data(s.utf8) }
-func bin(_ d: Data) -> Data { Data([0xc4, UInt8(d.count)]) + d }
+/// A wake as app-links' open_wake gives it, opened with the alias
+/// (rfed_app::wake_json; RFed-spec-next RFed.md §6.3): {"ok", "node",
+/// "message", "channel", "names_home"}, bytes as hex. Until the move to
+/// version 3 (6f0ebd3) the wake was RFed's msgpack map (receiver, sender,
+/// channel, message), read here.
+func opened(_ fields: [String: Any]) -> String {
+    String(decoding: try! JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]), as: UTF8.self)
+}
+func hex(_ d: Data) -> String { d.map { String(format: "%02x", $0) }.joined() }
 
 func testParse() {
-    let receiver = hash(0x11), sender = hash(0x22), channel = hash(0x33)
+    let node = hash(0x11), channel = hash(0x33), message = Data(repeating: 0x44, count: 32)
+    func wake(_ change: (inout [String: Any]) -> Void = { _ in }) -> String {
+        var fields: [String: Any] = ["ok": true, "node": hex(node), "message": hex(message),
+                                     "channel": NSNull(), "names_home": true]
+        change(&fields)
+        return opened(fields)
+    }
 
-    let lxmf = Data([0x82]) + key("receiver") + bin(receiver) + key("sender") + bin(sender)
-    check(MeshWake.parse(lxmf) == MeshWake.Wake(receiver: receiver, sender: sender, channel: nil),
-          "an LXMF wake: receiver and sender")
+    check(MeshWake.parse(wake()) == MeshWake.Wake(node: node, message: message, channel: nil, namesHome: true),
+          "an LXMF wake: the node that woke and the message it names, from this device's node")
+    check(MeshWake.parse(wake { $0["channel"] = hex(channel) })?.channel == channel, "a channel wake names its channel")
+    check(MeshWake.parse(wake { $0["names_home"] = false })?.namesHome == false,
+          "a wake from a node this device does not use says so")
+    check(MeshWake.parse(wake { $0["names_home"] = nil })?.namesHome == false, "no names_home reads as not this device's node")
+    check(MeshWake.parse(wake { $0["node"] = hex(node).uppercased() })?.node == node, "hex in either case")
+    check(MeshWake.parse(wake { $0["message"] = nil })?.message == nil, "a wake that names no message still goes on")
+    check(MeshWake.parse(wake { $0["channel"] = hex(Data(repeating: 3, count: 8)) })?.channel == nil,
+          "a channel that is not 16 bytes is left out, and the wake goes on")
 
-    let distro = Data([0x81]) + key("receiver") + bin(receiver)
-    check(MeshWake.parse(distro) == MeshWake.Wake(receiver: receiver, sender: nil, channel: nil),
-          "a distro wake: the receiver alone")
-
-    let chan = Data([0x82]) + key("channel") + bin(channel) + key("receiver") + bin(receiver)
-    check(MeshWake.parse(chan)?.channel == channel, "a channel wake, keys in any order")
-
-    let map16 = Data([0xde, 0x00, 0x01]) + key("receiver") + bin(receiver)
-    check(MeshWake.parse(map16)?.receiver == receiver, "a map16 header")
-
-    let later = Data([0x83]) + key("receiver") + bin(receiver)
-        + key("message") + bin(Data(repeating: 0x44, count: 32))
-        + key("count") + Data([0x05])
-    check(MeshWake.parse(later)?.receiver == receiver,
-          "fields RFed adds later (a 32-byte bin, an int) do not stop the wake")
-
-    // RFed-spec Notify.md 1cd0e63: the wake names its message by its
-    // transient id, and an LXMF wake names no sender.
-    let message = Data(repeating: 0x44, count: 32)
-    let named = Data([0x82]) + key("receiver") + bin(receiver) + key("message") + bin(message)
-    check(MeshWake.parse(named) == MeshWake.Wake(receiver: receiver, sender: nil, channel: nil, message: message),
-          "a wake names its message")
-    check(MeshWake.parse(Data([0x82]) + key("receiver") + bin(receiver) + key("message") + bin(hash(0x44)))?.message
-            == nil,
-          "a message id that is not 32 bytes is left out, and the wake goes on")
-
-    check(MeshWake.parse(Data([0x81]) + key("sender") + bin(sender)) == nil, "no receiver: dropped")
-    check(MeshWake.parse(Data([0x81]) + key("receiver") + bin(Data(repeating: 1, count: 8))) == nil,
-          "a receiver that is not 16 bytes: dropped")
-    check(MeshWake.parse(Data([0x81]) + key("receiver") + key("0123456789abcdef")) == nil,
-          "a receiver as a string, not bin: dropped")
-    check(MeshWake.parse(distro + Data([0x00])) == nil, "trailing bytes: dropped")
-    check(MeshWake.parse(Data([0x82]) + key("receiver") + bin(receiver)) == nil, "a short map: dropped")
-    check(MeshWake.parse(Data()) == nil, "empty: dropped")
-    check(MeshWake.parse(Data([0x93, 0x01, 0x02, 0x03])) == nil, "not a map: dropped")
-    check(MeshWake.parse(Data([0x81]) + key("receiver") + Data([0xc4, 0x10, 0x01])) == nil,
-          "a cut-off value: dropped")
+    check(MeshWake.parse(opened(["ok": false])) == nil, "a packet that did not open with the alias: dropped")
+    check(MeshWake.parse(wake { $0["ok"] = nil }) == nil, "no ok: dropped")
+    check(MeshWake.parse(wake { $0["node"] = nil }) == nil, "no node: dropped")
+    check(MeshWake.parse(wake { $0["node"] = hex(Data(repeating: 1, count: 8)) }) == nil, "a node that is not 16 bytes: dropped")
+    check(MeshWake.parse(wake { $0["node"] = String(repeating: "zz", count: 16) }) == nil, "a node that is not hex: dropped")
+    check(MeshWake.parse(wake { $0["node"] = String(hex(node).dropLast()) }) == nil, "an odd number of hex digits: dropped")
+    check(MeshWake.parse("") == nil, "empty: dropped")
+    check(MeshWake.parse("not json") == nil, "not JSON: dropped")
+    check(MeshWake.parse("[1, 2, 3]") == nil, "not an object: dropped")
 }
 
 // MARK: - The source
@@ -128,50 +128,59 @@ func ordered(_ text: String, _ needles: [String]) -> Bool {
 }
 
 func testFFI() {
-    guard let rust = sourceFile(["rust", "retichat-ffi", "src", "lib.rs"]),
+    guard let ffi = sourceFile(["rust", "retichat-ffi", "src", "rfed.rs"]),
           let header = sourceFile(["Retichat", "Bridge", "CRetichatFFI.h"]),
-          let bridge = sourceFile(["Retichat", "Bridge", "RetichatBridge.swift"]) else { return }
+          let rfedProtocol = sourceFile(["Retichat", "Services", "RfedProtocol.swift"]),
+          let appLinks = sourceFile(["..", "app-links", "src", "rfed.rs"]) else { return }
 
-    let destination = member(rust, "fn notify_relay_destination(")
-    check(ordered(destination, ["Destination::new_inbound(", "DestinationType::Single", "\"rfed\"", "\"notify\""]),
-          "FFI: the relay is rfed.notify, inbound, under the device's identity")
-    let start = member(rust, "pub extern \"C\" fn retichat_notify_relay_start(")
-    check(ordered(start, ["set_packet_callback(", "Transport::register_destination(", "Transport::publish_destination("]),
-          "FFI: each wake goes to the callback; registered, then published so RFed has a path")
-    check(start.contains("from_secs(30 * 60)") && start.contains("None,\n    );"),
-          "FFI: refreshed every 30 minutes like lxmf.delivery, with no app_data (DESIGN_PRINCIPLES §9)")
-    check(!start.contains("set_proof_strategy"), "FFI: wakes are not proved (RFed sends them unproved)")
-    check(member(rust, "pub extern \"C\" fn retichat_notify_relay_stop(").contains("Transport::unpublish_destination("),
-          "FFI: stop unpublishes it")
-    check(header.contains("int32_t retichat_notify_relay_start(") && header.contains("int32_t retichat_notify_relay_stop(void);"),
+    // §6.5: "The device sets its wake address to prove all".
+    let hold = member(appLinks, "pub fn host_wake_address(")
+    check(ordered(hold, ["AppLinks::hold_address(", "identity: alias.clone()", "app_name: APP_NAME.to_owned()",
+                         "aspects: vec![WAKE_ASPECT.to_owned()]", "accepts_links: false",
+                         "on_wake(Wake::read(plaintext));", "true"])
+              && appLinks.contains("pub const APP_NAME: &str = \"rfed\";")
+              && appLinks.contains("pub const WAKE_ASPECT: &str = \"notify\";"),
+          "app-links: the wake address is rfed.notify under the alias; every packet that reaches it is proved and read as a wake")
+    check(member(ffi, "pub extern \"C\" fn retichat_rfed_host_wake(")
+              .contains("rfed_app::host_wake(&alias, addresses(home, home_len), json_callback(callback, context))"),
+          "FFI: hosted through app-links, each wake to the callback as the JSON open_wake gives")
+    check(member(ffi, "pub extern \"C\" fn retichat_rfed_announce_wake(").contains("AppLinks::announce_held(&address, None, &names)"),
+          "FFI: announced with no app_data (DESIGN_PRINCIPLES §9)")
+    check(header.contains("int32_t retichat_rfed_host_wake(") && header.contains("int32_t retichat_rfed_announce_wake("),
           "header: both declared")
-    check(bridge.contains("NotificationCenter.default.post(name: MeshWake.received"),
-          "bridge: each wake is posted as MeshWake.received")
+    check(rfedProtocol.contains("retichat_rfed_host_wake(") && rfedProtocol.contains("retichat_rfed_announce_wake("),
+          "RfedProtocol: hostWake and announceWake call them")
 }
 
 func testRegistrar() {
-    guard let registrar = sourceFile(["Retichat", "Services", "RfedNotifyRegistrar.swift"]) else { return }
-    let register = member(registrar, "func registerMeshRelay(")
-    check(register.contains("operation: \"register\"") && register.contains("channelHash: nil"),
-          "registrar: the relay is registered for LXMF wakes (direct messages and the distro)")
-    check(register.contains("registrations.owe("), "registrar: owed to the node like the push relay's")
-    let unregister = member(registrar, "func unregisterMeshRelay(")
-    check(unregister.contains("operation: \"unregister\"") && unregister.contains(".owe("),
-          "registrar: the unregistration is owed too, sent on an established rfed.link")
-    check(unregister.contains("path: \"/notify/unregister\""), "registrar: on /notify/unregister")
-    check(unregister.contains("prefs.meshWakeRelayHex = nil"), "registrar: and forgotten once rfed proves it")
-    check(member(registrar, "func deregisterFrom(").contains("prefs.meshWakeRelayHex"),
-          "registrar: a node change unregisters the mesh relay from the old node too")
+    guard let registrar = sourceFile(["Retichat", "Services", "RfedNotifyRegistrar.swift"]),
+          let client = sourceFile(["Retichat", "Services", "RfedChannelClient.swift"]) else { return }
+    let host = member(registrar, "func hostWake(")
+    check(ordered(host, ["guard hostedWake == nil, aliasHandle != 0 else { return }",
+                         "RfedProtocol.hostWake(alias: aliasHandle, home: home, { json in",
+                         "NotificationCenter.default.post(name: MeshWake.received, object: nil, userInfo: [MeshWake.payloadKey: json])",
+                         "hostedWake = wakeAddress"]),
+          "registrar: hosted once a run under the alias, each wake opened and posted as MeshWake.received")
+    check(ordered(host, ["prefs.meshWakeAnnouncedAt", ">= 24 * 3600", "RfedProtocol.announceWake(alias: aliasHandle, interfaces: nil)"]),
+          "registrar: announced when it has not been in the last day, and at no other time (§6.5)")
+    check(member(registrar, "func relays(").contains("if hostedWake != nil { rows.append([wake, NSNull()]) }"),
+          "registrar: while hosted, a relay with no bridge is one of this device's rows for the hello's differences")
+    check(host.contains("if !listed { Task { await registerRelay(node: node, bridge: nil) } }"),
+          "registrar: registered at once when the node's hello is in and did not list it")
+    let atHello = member(registrar, "func atHello(")
+    check(atHello.contains("\"path\": \"/notify/unregister\", \"wake_address\": wake,")
+              && atHello.contains("await registerRelay(node: node, bridge: bridge.flatMap { Data(hexString: $0) })")
+              && member(registrar, "private func registerRelay(").contains("\"path\": \"/notify/register\", \"alias_key\": aliasKey.hexString,"),
+          "registrar: registered and removed as the hello's differences say (§6.2)")
+    check(member(registrar, "func deregisterFrom(").contains("RfedProtocol.request([\"path\": \"/forget\"])"),
+          "registrar: a node given up is told /forget, which ends its relays too (§3.6)")
     // James, 2026-11-05: channel wakes follow each channel's push toggle (a
-    // private channel is sometimes a group chat).
-    check(register.contains("for channelHash in pushEnabledChannels()") && register.contains("oweMeshChannel("),
-          "registrar: the relay is registered for every channel whose push toggle is on")
-    check(unregister.contains("for channelHash in pushEnabledChannels()") && unregister.contains("channelUnregistrations.owe("),
-          "registrar: and unregistered for them")
-    check(member(registrar, "func registerForChannel(").contains("self.oweMeshChannel("),
-          "registrar: a channel's push turned on registers the hosted relay for it")
-    check(member(registrar, "func deregisterForChannel(").contains("prefs.meshWakeRelayHex"),
-          "registrar: and turned off, unregisters it")
+    // private channel is sometimes a group chat). Since 6f0ebd3 that is the
+    // channel subscription's wake flag (§4.1), not a relay per channel.
+    check(client.contains(".map { [Self.normalizedHex($0.id), UserPreferences.shared.isChannelPushEnabled($0.id)] }")
+              && member(client, "func enableChannelPush(").contains("setWakeFlag(channelHashHex: channelHashHex)")
+              && member(client, "func disableChannelPush(").contains("setWakeFlag(channelHashHex: channelHashHex)"),
+          "channels: the wake flag is each channel's push toggle, and the toggle sets it")
 }
 
 func testStack() {
@@ -183,31 +192,37 @@ func testStack() {
     let setUp = member(repo, "private func setUpMeshWake(")
     check(setUp.contains("MeshWake.wanted(savedRNode: hasEnabledRNode, rtnodeSwitchOn: prefs.rtnodeBluetoothEnabled)"),
           "stack: only with a Bluetooth radio configured")
-    check(ordered(setUp, ["meshWakeStart(identityHandle:", "meshWakeRelayHex = relayHex", "registerMeshRelay("]),
-          "stack: hosted first, then remembered and registered")
-    check(setUp.contains("unregisterMeshRelay("), "stack: with no radio, a relay registered before is unregistered")
+    check(ordered(setUp, ["guard MeshWake.wanted(", "else { return }", "RfedNotifyRegistrar.shared.hostWake()"]),
+          "stack: with one, the wake address is hosted")
+    check(!setUp.contains("unregister"),
+          "stack: with no radio it hosts none, and the home node's hello removes the relay with no bridge it still lists")
     let stop = member(repo, "func stopService(")
-    check(ordered(stop, ["meshWakeStop()", "client?.shutdown()"]), "stack: stopped before the stack shuts down")
+    check(ordered(stop, ["RfedNotifyRegistrar.shared.stackStopped()", "client?.shutdown()"]),
+          "stack: the wake address goes with the stack")
 }
 
 func testAppDelegate() {
     guard let app = sourceFile(["Retichat", "RetichatApp.swift"]) else { return }
     let launch = member(app, "didFinishLaunchingWithOptions launchOptions:")
-    check(ordered(launch, ["forName: MeshWake.received", "MeshWake.parse(", "wake.receiver == self.repository.ownHash",
+    check(ordered(launch, ["forName: MeshWake.received", "note.userInfo?[MeshWake.payloadKey] as? String",
+                           "MeshWake.parse(opened)", "guard wake.namesHome else {",
                            "if let channel = wake.channel", "self.channelClient.hasChannel(channelHashHex:",
                            "not a channel here: ignored", "self.collector.request(why: \"a wake for channel",
                            "self.collector.request(why: \"a wake for message"]),
-          "app: a mesh wake for this device collects in order, a channel wake for a channel here")
+          "app: a mesh wake that names this device's node collects in order, a channel wake for a channel here")
     // James, 2026-11-05: "distro and propagation should be first", and "if a
-    // Channel is registered as a notify, it should be pulled".
-    guard let rfedCollect = sourceFile(["Retichat", "Services", "RfedCollect.swift"]) else { return }
-    check(ordered(member(rfedCollect, "private func collect(why:"),
-                  ["RfedLink.shared.holding(nodeHexes: [node])", "RfedDistroClient.shared.pull()",
-                   "repository.syncPropagationNode()", "channelClient.pullPushChannels()"]),
-          "collect: one run, the distro queue, then propagation, then the channels with push on")
-    check(launch.contains("RfedLink.shared.setCollector {") && launch.contains("linkOpened: true")
-              && launch.contains("repository.collectAll = {"),
-          "app: a link the device doesn't hold, and the 6-hour check, collect too")
+    // Channel is registered as a notify, it should be pulled". Since 6f0ebd3
+    // the collection is the home node's hello, and its run is in that order.
+    guard let rfedCollect = sourceFile(["Retichat", "Services", "RfedCollect.swift"]),
+          let hello = sourceFile(["Retichat", "Services", "RfedHello.swift"]) else { return }
+    check(member(rfedCollect, "private func collect(why:").contains("await RfedHello.shared.collect(nodeHex: node)")
+              && ordered(member(hello, "private func run(node:"),
+                         ["RfedDistroClient.shared.pull()", "repository.syncPropagationNode()",
+                          "guard !slow || UserPreferences.shared.isChannelPushEnabled(channel) else { continue }",
+                          "channels.pullListed(channelHex: channel)"]),
+          "collect: the hello's run, the distro queue, then propagation, then the channels (with push on, over a slow route)")
+    check(launch.contains("repository.collectAll = { [weak self] why in self?.collector.request(why: why) }"),
+          "app: the 6-hour check collects too (a link opened for requests says the hello itself)")
     let push = member(app, "didReceiveRemoteNotification userInfo:")
     check(push.contains("self.collectAfterWake(isActive: isActive)"), "app: the push path shares it")
     let collect = member(app, "private func collectAfterWake(")

@@ -116,7 +116,10 @@ check(inOrder(trySend, [
     "postsAwaitingAnswer[canonicalId] = optimisticId",
     "let answer = await RfedLink.shared.request(nodeHex: channel.rfedNodeHash, path: \"/channel/publish\"",
     "let echoed = postsAwaitingAnswer[canonicalId] == nil",
-    "if let refusal = Self.publishRefusal(answer) {",
+    // The answer read by app-links' rules (RfedProtocol.accepted) since the
+    // move to RFed's version 3: [true], or [false, reason] (RFed.md §3.3).
+    "let verdict = RfedProtocol.accepted(\"/channel/publish\", answer)",
+    "if !verdict.ok, let refusal = verdict.reason {",
     "guard echoed else {",
     "guard answer != nil else { return .unanswered }",
     "postsAwaitingAnswer.removeValue(forKey: canonicalId)",

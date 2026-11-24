@@ -847,7 +847,8 @@ func testTheChannelSend() {
     check(before(send, "let postName = channelPostName(for: channel, postingHex: postingHex)", "displayName: postName)"),
           "the pack gets the §4.2 decision, for the posting identity")
     check(before(send, "let answer = await RfedLink.shared.request(nodeHex: channel.rfedNodeHash, path: \"/channel/publish\"", "recordPostName(post.displayName, channelHashHex: channel.id, postingHex: post.postingHex)")
-            && before(send, "if let refusal = Self.publishRefusal(answer) {", "recordPostName(post.displayName"),
+            // Since 6f0ebd3 the answer is read by app-links' rules (RFed-spec-next RFed.md §3.3).
+            && before(send, "if !verdict.ok, let refusal = verdict.reason {", "recordPostName(post.displayName"),
           "the name is recorded only after RFed took the post")
     let note = body(client, "private func noteSender(")
     check(note.contains("guard DisplayNames.isNewer(postMs, than: row.channelNameAtMs) else {")

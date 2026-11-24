@@ -5,6 +5,12 @@
 // was running, owed until proved. Port of Retichat-android
 // HeldLinkRegistrationsTest.kt.
 //
+// Since the move to RFed's version 3 (6f0ebd3) the app makes no
+// HeldLinkRegistrations: the relays are sent as the home node's hello lists
+// them (RfedNotifyRegistrar.atHello, RFed-spec-next RFed.md §3.2, §6.2), and
+// the push token goes to the bridge through app-links (rfed_app::bridge_token,
+// §6.4). The type stays in ConnectionStateManager.swift, and this test with it.
+//
 // The type lives in ConnectionStateManager.swift between the BEGIN/END
 // HeldLinkRegistrations markers (Foundation only); the test lifts that block
 // out, as the web tests lift handlers out of app.js. Run from the workspace

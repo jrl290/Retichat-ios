@@ -36,12 +36,18 @@
 //     Retichat-ios/Retichat/Services/DeliveryPolicy.swift \
 //     Retichat-ios/Retichat/Services/GroupStatuses.swift \
 //     Retichat-ios/Retichat/Services/GroupEnvelopes.swift \
+//     Retichat-ios/Retichat/Services/MeshWake.swift \
 //     Retichat-ios/tests/DistroChannelsFFITests.swift \
 //     Retichat-ios/Frameworks/RetichatFFI.xcframework/ios-arm64_x86_64-maccatalyst/libretichat_ffi.a \
 //     -Xlinker -framework -Xlinker CoreBluetooth -Xlinker -framework -Xlinker IOKit \
 //     -Xlinker -framework -Xlinker Security -Xlinker -framework -Xlinker SystemConfiguration \
 //     -Xlinker -framework -Xlinker CoreFoundation -lc++ -lresolv -lz -lbz2 && \
 //   /private/tmp/claude-501/distro-channels-ffi
+//
+// MeshWake.swift is an input since RetichatBridge.swift posts MeshWake.received
+// (67eeff2, the mesh wake); the command lacked it from then on, so it did
+// not compile. The Catalyst slice of Frameworks/RetichatFFI.xcframework is
+// what build_rust.sh makes (Frameworks/ is not in git).
 
 import CryptoKit
 import Foundation
@@ -499,7 +505,9 @@ func aMessageIsSealedThroughTheBridgeForItsDistroAndTheProofIsDsSignatureOverThe
     let signed = Data("rfed.distro.sync".utf8) + Data([0x01]) + distro.delivery + Data(SHA256.hash(data: sealed.sealed))
     let publicKey = try? Curve25519.Signing.PublicKey(rawRepresentation: distro.publicKey.suffix(32))
     check(publicKey?.isValidSignature(sealed.syncSig, for: signed) == true, "the proof is D's signature over SIGNED")
-    check(publicKey?.isValidSignature(sealed.syncSig, for: signed.dropLast() + [0]) == false, "and the verifier is not vacuous")
+    // The last byte flipped, never set to 0: a hash ending in 0 left SIGNED as it was (one run in 256).
+    check(publicKey?.isValidSignature(sealed.syncSig, for: signed.dropLast() + [(signed.last ?? 0) ^ 0x01]) == false,
+          "and the verifier is not vacuous")
     let otherBytes = Data("rfed.distro.sync".utf8) + Data([0x01]) + distro.delivery + Data(SHA256.hash(data: sealed.sealed + [0]))
     check(publicKey?.isValidSignature(sealed.syncSig, for: otherBytes) == false, "it binds these sealed bytes only")
 

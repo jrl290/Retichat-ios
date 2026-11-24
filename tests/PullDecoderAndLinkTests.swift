@@ -18,6 +18,11 @@
 //      production decoder in `RfedChannelClient.swift` — when the production
 //      decoder changes the copy here MUST be updated in lockstep, otherwise
 //      this script silently passes against the wrong shape.
+//      Since the move to RFed's version 3 (6f0ebd3) nothing calls it: the pull
+//      is `/channel/pull` with the channel, answered by a page [true, [post, ...],
+//      more] (RFed-spec-next RFed.md §3.5, §4.4), which app-links reads
+//      (RfedProtocol.page). Items 1-3 guard the helper only while it stays;
+//      a check below fails once it goes, so they go with it.
 //
 //   2. The historical bounds-check bug (`limitedBy: endIndex` compared with
 //      `!= endIndex` instead of `!= nil`) returned a valid index when the
@@ -47,9 +52,10 @@
 //      use held persistent links. Channel backlog pull stays on the ephemeral
 //      path and uses a one-shot raw request after AppLinks reports readiness.
 //
-//   8. Source-level hooks: channel backlog pull must target `rfed.channel.pull`
-//      with an addressed channel-hash payload, and the channel conversation
-//      must trigger that pull again on app foreground.
+//   8. Source-level hooks: channel backlog pull must go on rfed.link as
+//      `/channel/pull` with the channel (app-links' request), read as a page,
+//      and the channel conversation must trigger that pull again on app
+//      foreground.
 
 import Foundation
 
@@ -652,9 +658,21 @@ func testChannelPullSourceUsesSplitDestinationAndAddressedPayload() {
             fragment.contains("RfedLink.shared.request(nodeHex: nodeKey, path: \"/channel/pull\""),
             "channel pull goes on rfed.link as /channel/pull"
         )
+        // RFed-spec-next RFed.md §4.4 (6f0ebd3): the request is app-links'
+        // channel (a bin), answered by a page [true, [post, ...], more].
         check(
-            fragment.contains("payload: Self.msgpackBin(channelHashData)"),
-            "channel pull sends the addressed channel hash payload"
+            fragment.contains("RfedProtocol.request([\"path\": \"/channel/pull\", \"channel\": RfedProtocol.hex(channelHashData)])"),
+            "channel pull sends the channel"
+        )
+        check(
+            fragment.contains("guard let page = RfedProtocol.page(\"/channel/pull\", response) else {")
+                && fragment.contains("self.canPullMore[channelKey] = page.more")
+                && fragment.contains("return page.more"),
+            "the answer is read as a page, whose `more` says whether to offer another"
+        )
+        check(
+            !fragment.contains("decodePullResponse(") && source.contains("nonisolated static func decodePullResponse(_ data: Data)"),
+            "the pull no longer decodes the old envelope; the mirrored decoder is still in RfedChannelClient.swift (remove items 1-3 with it)"
         )
         check(
             !fragment.contains("aspects: [\"delivery\"]"),

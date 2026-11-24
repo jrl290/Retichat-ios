@@ -7,6 +7,11 @@
 // ingests the saved blobs. Also the push toggle's disable path, which passed
 // the unregister hash where the register hash belongs.
 //
+// Since the move to RFed's version 3 (6f0ebd3): the channel is named by the
+// push's wake, opened with the alias (RFed.md §6.3); the NSE says the hello
+// before its /channel/pull (§3.1, §4.4); and the push toggle is the channel
+// subscription's wake flag (§4.1).
+//
 // Run from the workspace root with:
 //
 //   { echo 'import Foundation'; \
@@ -169,9 +174,16 @@ func testAPostSignedByTheUsersOwnDistroIsNeverShown() {
 
 func testTheWiring() {
     let pull = source("NotificationService/NSEChannelPull.swift")
-    check(before(pull, "NSEDistroPull.ensurePath(to: dest", "NSEDistroPull.linkRequest("),
+    check(before(pull, "NSEDistroPull.ensurePath(to: dest", "RfedProtocol.helloThen(nodeLink: dest"),
           "the NSE has a confirmed path to rfed.link before its request (the distro lesson)")
-    check(pull.contains("aspects: \"link\", path: \"/channel/pull\""), "it pulls /channel/pull on rfed.link")
+    // RFed-spec-next RFed.md §3.1, §4.4 (6f0ebd3): on a link identified as this
+    // device, the hello and then /channel/pull with the channel, answered by a page.
+    check(pull.contains("let pull: [String: Any] = [\"path\": \"/channel/pull\", \"channel\": key]")
+            && pull.contains("RfedProtocol.helloThen(nodeLink: dest, device: identityHandle, requests: [pull], ceiling: left)"),
+          "it pulls /channel/pull on rfed.link, after the hello")
+    check(pull.contains("guard answers[1][\"ok\"] as? Bool == true, let items = answers[1][\"items\"] as? [String] else {")
+            && pull.contains("let more = answers[1][\"more\"] as? Bool ?? false"),
+          "the pull's answer is read as a page: its posts and whether more is left")
     check(before(pull, "PendingNotification.saveNSEChannelBlobs(", "unpackToShow(name: entry.name"),
           "every pulled blob is saved before any is unpacked (the pull drained RFed)")
     check(pull.contains("if entry.notify {"), "nothing is unpacked to show when the channel's Notifications are off")
@@ -184,8 +196,21 @@ func testTheWiring() {
           "the distro's hash comes from the key the app shared in the App Group Keychain, before the first round")
 
     let nse = source("NotificationService/NotificationService.swift")
-    check(nse.contains("(request.content.userInfo[\"rfed\"] as? [String: Any])?[\"channel\"] as? String"),
-          "the NSE reads the channel from the push (apns-bridge rfed.channel)")
+    // RFed-spec-next RFed.md §6.3, §6.4 (6f0ebd3): the push carries the wake
+    // encrypted to the alias (rfed.wake, base64); the channel is the wake's,
+    // and only a wake that names a node this device uses is acted on.
+    check(nse.contains("let channelHex = Self.wakeChannel(request.content.userInfo)"),
+          "the NSE reads the channel from the push's wake")
+    let wakeChannel = nse.range(of: "static func wakeChannel(_ userInfo: [AnyHashable: Any]) -> String? {")
+        .map { String(nse[$0.lowerBound...]) } ?? ""
+    check(before(wakeChannel, "rfed[\"wake\"] as? String", "PendingNotification.readAliasKey()")
+            && before(wakeChannel, "PendingNotification.readAliasKey()", "RfedProtocol.openWake(alias: alias, encrypted: encrypted, home: nodes)")
+            && before(wakeChannel, "RfedProtocol.openWake(", "guard wake[\"names_home\"] as? Bool == true else {")
+            && before(wakeChannel, "guard wake[\"names_home\"] as? Bool == true else {", "return wake[\"channel\"] as? String"),
+          "the wake is opened with the alias, and names the channel only when it names this device's node")
+    check(wakeChannel.contains("PendingNotification.readDistroPullRoute()")
+            && wakeChannel.contains("for entry in PendingNotification.readChannelPushDirectory().values {"),
+          "this device's nodes are its home node's link and its push channels' nodes' links")
     check(before(nse, "channelPull = NSEChannelPull.run(", "distro = NSEDistroPull.run("),
           "a channel push pulls the channel; any other push pulls the distro")
     check(nse.contains("DisplayNames.channelNotificationTitle(channelName: channelPull.channelName, label: label)")
@@ -202,10 +227,21 @@ func testTheWiring() {
           "a channel push also pulls the distro while time is left (APNs keeps one pending push)")
 
     let client = source("Retichat/Services/RfedChannelClient.swift")
+    // RFed-spec-next RFed.md §4.1 (6f0ebd3): a channel's push setting is its
+    // subscription's wake flag. The toggle subscribes again with it, and a
+    // node not reached now gets it at its next hello, whose differences send
+    // the flag the node lacks: nothing is owed to forget (the disable path
+    // that passed the wrong hash, 2026-09-26, is gone with the channel's
+    // notify registration).
     let disable = client.range(of: "func disableChannelPush(channelHashHex: String) {")
-        .map { String(client[$0.lowerBound...].prefix(1200)) } ?? ""
-    check(disable.contains("nodeHex: notifyNode,") && !disable.contains("aspects: [\"notify\""),
-          "disable passes the node the registration was owed to, so switching push back on sends again")
+        .map { String(client[$0.lowerBound...].prefix(400)) } ?? ""
+    check(disable.contains("UserPreferences.shared.disableChannelPush(channelHashHex)")
+            && disable.contains("setWakeFlag(channelHashHex: channelHashHex)")
+            && !client.contains("deregisterForChannel(") && !client.contains("registerForChannel("),
+          "disable drops the subscription's wake flag, with no channel registration to forget")
+    check(client.contains("let wake = UserPreferences.shared.isChannelPushEnabled(RfedProtocol.hex(channelHashData))")
+            && client.contains(".map { [Self.normalizedHex($0.id), UserPreferences.shared.isChannelPushEnabled($0.id)] }"),
+          "the subscribe and the hello's list carry the push setting, so switching push back on sends it again")
     check(client.components(separatedBy: "publishPushDirectory()").count >= 5,
           "the directory is rewritten on enable, disable, leave and load")
     check(client.contains("guard didLoadPersistedState, !ownHashHex.isEmpty, !channels.isEmpty else { return }\n        let pairs = PendingNotification.readAndClearNSEChannelBlobs()"),

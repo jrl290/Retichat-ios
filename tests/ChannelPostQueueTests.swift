@@ -23,6 +23,11 @@
 // post everyone saw. A send with no answer leaves the post awaiting its echo,
 // so a late echo makes the placeholder the post, not a second bubble.
 //
+// Since the move to RFed's version 3 (6f0ebd3) the post goes as
+// /channel/publish [channel, post, stamp] (RFed.md §4.2), stamped at the cost
+// the node announces, and a refused post goes a second time only when that
+// cost has changed since the first send.
+//
 // Run from the workspace root with:
 //
 //     swift Retichat-ios/tests/ChannelPostQueueTests.swift
@@ -82,8 +87,20 @@ check(send.contains("guard canIssueRfedOperations, Self.linkUp(RfedLink.shared.s
       "the send waits for the stack and the channel's rfed.link")
 check(send.contains("queuePost(optimisticId: optimisticId, channel: channel)"), "it is queued, not sent into a link that is not up")
 check(!client.contains("enqueuePendingSend"), "no post waits in memory only")
-check(send.components(separatedBy: "if requeueIfLinkDown(optimisticId: optimisticId, channel: liveChannel) { return }").count - 1 == 3,
+// Four failures since the move to RFed's version 3 (6f0ebd3): the first send's,
+// the second send's, its cost's refresh, and the one where the node's
+// announced cost is the one the first send was stamped at (RFed.md §4.2: a
+// second send only at a changed cost, else it is refused again). Each one
+// that would fail the post asks after the link first.
+check(send.components(separatedBy: "if requeueIfLinkDown(optimisticId: optimisticId, channel: liveChannel) { return }").count - 1 == 4
+      && send.components(separatedBy: "markOptimisticFailed(").count - 1
+      == send.components(separatedBy: "if requeueIfLinkDown(optimisticId: optimisticId, channel: liveChannel) { return }\n            markOptimisticFailed(").count - 1,
       "every failure with the link gone queues it again rather than failing it")
+check(inOrder(send, ["let costTried = RfedLink.shared.postCost(nodeHex: liveChannel.rfedNodeHash)",
+                     "guard RfedLink.shared.postCost(nodeHex: liveChannel.rfedNodeHash) != costTried else {",
+                     "if requeueIfLinkDown(optimisticId: optimisticId, channel: liveChannel) { return }",
+                     "markOptimisticFailed("]),
+      "a refused post goes a second time only at a cost other than the first send's")
 
 // A link that died in the background still reads ACTIVE until its own
 // request timeout tears it down (AppLinks then re-opens it): a post sent on it
@@ -133,11 +150,17 @@ check(inOrder(trySendBody, [
     "packedPosts[optimisticId] = post",
 ]), "trySend sends the post it packed before, and packs one (and keeps it) only when there is none")
 check(count(client, "channelLxmPack(") == 1, "nothing else packs a channel post")
+// RFed.md §4.2: /channel/publish [channel, post, stamp], the stamp over the
+// channel and the post at the node's announced cost (RfedProtocol.postStamp).
 check(inOrder(trySendBody, [
     "let lxmfData = post.wirePayload",
     "let tsMs = post.timestampMs",
-    "var payload = lxmfData",
-    "bridge.channelComputeStamp(payload: payload, cost: Int32(cost))",
+    "let channelPart = Data(lxmfData.prefix(16))",
+    "let postPart = Data(lxmfData.dropFirst(16))",
+    "let cost = RfedLink.shared.postCost(nodeHex: channel.rfedNodeHash) ?? 0",
+    "RfedProtocol.postStamp(channel: channelPart, post: postPart, cost: UInt32(max(0, cost)))",
+    "RfedProtocol.request([\"path\": \"/channel/publish\", \"channel\": RfedProtocol.hex(channelPart),",
+    "\"post\": RfedProtocol.hex(postPart), \"stamp\": stampValue]",
     "let canonicalId = (Data(hexString: post.postingHex) ?? Data()).hexString",
     "recordPostName(post.displayName, channelHashHex: channel.id, postingHex: post.postingHex)",
 ]), "only the stamp is computed again, over the same wire payload; the id and the name are the packed post's")

@@ -22,6 +22,14 @@
 // directory, never the App Group). The NSE and app wiring needs UIKit, the
 // FFI and SwiftData, so it is asserted on the source, like
 // NSEDeliveryHandOffTests.swift.
+//
+// Since the move to RFed's version 3 (6f0ebd3) the NSE says the hello, then
+// `/distro/pull`, on one link to the home node's rfed.link identified as this
+// device (RfedProtocol.helloThen; RFed-spec-next RFed.md §3.1, §5.4), and the
+// answer is a page, [true, [message, ...], more], which app-links reads.
+// NSEDistroPullDecoder, the old envelope's decoder, has no caller since: the
+// first two tests guard it only while it stays in NSEDistroPull.swift (the
+// run command extracts it, so its removal takes them with it).
 
 import Foundation
 
@@ -88,9 +96,13 @@ func testThePullRouteRoundTrips() {
 func testTheWiring() {
     let pull = source("NotificationService/NSEDistroPull.swift")
     let path = pull.range(of: "guard ensurePath(to: dest, from: route.sources")
-    let request = pull.range(of: "pullRequest(dest: dest")
+    let request = pull.range(of: "RfedProtocol.helloThen(nodeLink: dest, device: identityHandle,")
     check(path != nil && request != nil && path!.lowerBound < request!.lowerBound,
-          "the NSE has a path to rfed.distro.register before its link request (the iPad, 2026-09-26)")
+          "the NSE has a path to rfed.link before its link request (the iPad, 2026-09-26)")
+    check(pull.contains("requests: [[\"path\": \"/distro/pull\"]], ceiling: left)")
+            && pull.contains("guard answers[1][\"ok\"] as? Bool == true, let items = answers[1][\"items\"] as? [String] else {")
+            && pull.contains("let blobs = items.compactMap { RfedProtocol.bytes(hex: $0) }"),
+          "the hello, then /distro/pull, whose answer is read as a page")
     check(pull.contains("retichat_transport_clone_path_and_identity("),
           "the path is seeded from the node's destinations, as the app does")
     // The iPad, 2026-09-26 20:17 and 22:20: a stored path, trusted, led to a
@@ -144,7 +156,7 @@ func testTheWiring() {
 func testMorePendingKeepsTheAlert() {
     let pull = source("NotificationService/NSEDistroPull.swift")
     check(pull.contains("var morePending = false"), "the pull's result says whether more was pending")
-    let decode = pull.range(of: "guard let (blobs, more) = NSEDistroPullDecoder.decode(response) else {")
+    let decode = pull.range(of: "let more = answers[1][\"more\"] as? Bool ?? false")
     let set = pull.range(of: "result.morePending = more\n            if !more { break }")
     check(decode != nil && set != nil && decode!.lowerBound < set!.lowerBound,
           "every decoded round sets it from that round's `more`, so the last round decides it")

@@ -39,10 +39,14 @@ func check(_ condition: @autoclosure () -> Bool, _ name: String, _ detail: Strin
     }
 }
 
-// Known destinations, from the staging and production chains.
+// Known destinations, from the staging chain and the default node.
 let stagingNode = "5143274db13e03f88c7950ccee9b3148"
 let stagingPropagation = "baad3f33be0cbb363f35d3d1a4383531"
-let productionPropagation = "0f75ac15961b7d2b1577a57bdb1fda3c"
+// The default node's lxmf.propagation: since the move to RFed's version 3
+// (6f0ebd3) the default is the private test network's node 555b6730...
+// (UserPreferences.defaultRfedNodeIdentityHash); 0f75ac15... was today's
+// node's, 7e5ff856..., kept only to tell it to forget the device.
+let defaultPropagation = "2796bdc524d6e2fc7bb4ba3a600ef89c"
 
 @main
 enum RfedDerivedHashesTests {
@@ -65,7 +69,7 @@ enum RfedDerivedHashesTests {
 
         check(prefs.effectiveRfedNodeIdentityHash == UserPreferences.defaultRfedNodeIdentityHash,
               "no node saved: the default node is in use")
-        check(prefs.effectiveLxmfPropagationHash == productionPropagation,
+        check(prefs.effectiveLxmfPropagationHash == defaultPropagation,
               "no node saved: propagation is the default node's",
               prefs.effectiveLxmfPropagationHash)
 
@@ -76,7 +80,7 @@ enum RfedDerivedHashesTests {
         check(stagingNotify.count == 32, "notify is derived from the node")
 
         prefs.rfedNodeIdentityHash = ""
-        check(prefs.effectiveLxmfPropagationHash == productionPropagation,
+        check(prefs.effectiveLxmfPropagationHash == defaultPropagation,
               "and back to the default node's when it is cleared", prefs.effectiveLxmfPropagationHash)
         check(prefs.effectiveRfedNotifyHash != stagingNotify,
               "notify follows the node back too")
@@ -98,7 +102,7 @@ enum RfedDerivedHashesTests {
         check(prefs.rfedDerivedLxmfPropagationHash == prefs.effectiveLxmfPropagationHash,
               "with no override the propagation node is the RFed's own")
         prefs.rfedNodeIdentityHash = ""
-        check(prefs.rfedDerivedLxmfPropagationHash == productionPropagation,
+        check(prefs.rfedDerivedLxmfPropagationHash == defaultPropagation,
               "and it follows the node in use", prefs.rfedDerivedLxmfPropagationHash)
 
         keys.forEach { defaults.removeObject(forKey: $0) }

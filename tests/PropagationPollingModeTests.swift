@@ -176,6 +176,13 @@ func testSourceHooksPropagationReadyPolling() {
 /// node comes up, after the delivery binding, instead of 1 s after the stack
 /// starts"). A second after the start, a Bluetooth relaunch has no RTNode link
 /// yet, so that sync reached nothing (staging: three relaunches, no sync).
+///
+/// Since the move to RFed's version 3 (6f0ebd3) the binding is the hello each
+/// new link says (RFed-spec-next RFed.md §3.1, §3.2): the propagation stream
+/// open (`sendPropagationStreamOpen`) and its binder are gone, and the sync
+/// follows the hello's answer at the home node, when it lists LXMF held for
+/// this device, after the Distro and the relays (RfedHello.swift, James's
+/// order).
 func testStartUpSyncFollowsTheBinding() {
     do {
         let repository = try sourceFile(["Retichat", "Services", "ChatRepository.swift"])
@@ -191,48 +198,55 @@ func testStartUpSyncFollowsTheBinding() {
         check(!polling.contains("asyncAfter") && !polling.contains("pollPropagationNode()\n        }\n    }"),
               "no sync on a timer after the start")
 
-        guard let open = sourceFragment(repository, start: "private func sendPropagationStreamOpen()",
-                                        end: "private static func streamOpenResponseOk") else {
-            check(false, "extracts sendPropagationStreamOpen")
+        let hello = try sourceFile(["Retichat", "Services", "RfedHello.swift"])
+        let link = try sourceFile(["Retichat", "Services", "RfedLink.swift"])
+        check(!repository.contains("sendPropagationStreamOpen") && !repository.contains("/propagation/stream/open")
+                  && !repository.contains("setBinder(owner: \"propagation\""),
+              "no propagation stream open, and no binder for it")
+        guard let ensure = sourceFragment(link, start: "func ensure(nodeHex: String) -> Data? {", end: "\n    }\n"),
+              let answered = sourceFragment(link, start: "private func helloAnswered(node: String, json: String) {", end: "\n    }\n"),
+              let run = sourceFragment(hello, start: "private func run(node: String, hello: [String: Any]) async {", end: "\n    }\n") else {
+            check(false, "extracts the link's set-up, its hello's answer and the hello's run")
             return
         }
-        guard let request = open.range(of: "path: \"/propagation/stream/open\""),
-              let sync = open.range(of: "self?.pollPropagationNode(force: true)"),
-              let verdict = open.range(of: "guard Self.streamOpenResponseOk(response) else") else {
-            check(false, "the binding is followed by a forced sync")
+        check(ensure.contains("RfedProtocol.setHello(nodeLink: dest, active: true, since: nil)"),
+              "every new link says the hello, so every new link syncs what waits")
+        guard let distroAt = run.range(of: "await RfedDistroClient.shared.atHello("),
+              let relaysAt = run.range(of: "await RfedNotifyRegistrar.shared.atHello("),
+              let syncAt = run.range(of: "if home, first.fetchLxmf, let repository {\n            _ = await repository.syncPropagationNode()"),
+              let channelsAt = run.range(of: "for channel in now.pullChannels {") else {
+            check(false, "the hello's answer is followed by a sync")
             return
         }
-        check(request.upperBound < sync.lowerBound, "the sync comes after the binding's answer")
-        check(sync.lowerBound < verdict.lowerBound, "whatever the answer, accepted or refused")
-        check(open.contains("if response != nil {\n                self?.pollPropagationNode(force: true)"),
-              "but not when the link gave no answer: the next link syncs")
-
-        guard let binder = sourceFragment(repository, start: "RfedLink.shared.setBinder(owner: \"propagation\", forPushes: true)",
-                                          end: "\n        }\n") else {
-            check(false, "extracts the propagation binder")
-            return
-        }
-        check(binder.contains("self.sendPropagationStreamOpen()"), "every fresh link is bound, so every fresh link syncs")
+        check(distroAt.upperBound < relaysAt.lowerBound && relaysAt.upperBound < syncAt.lowerBound
+                  && syncAt.upperBound < channelsAt.lowerBound,
+              "the sync comes after the Distro and the relays, before the channels")
+        check(answered.contains("guard answer[\"ok\"] as? Bool == true else {") && answered.contains("return\n        }\n        hellos[node] = answer\n        helloTaker?(node, answer)"),
+              "but not on a hello the node did not accept: the next link's hello runs it")
 
         // James, 2026-11-05: over a slow route the device holds no link to
         // RFed and is woken instead. A link it doesn't hold is not bound for
         // pushes, so no sync follows it: wakes sync with force, and the
         // casual cadence is six hours.
-        let link = try sourceFile(["Retichat", "Services", "RfedLink.swift"])
-        check(link.contains("where pushes || !pushBinders.contains(owner)"),
-              "a link the device doesn't hold skips the push binders")
+        // Since 6f0ebd3 nothing is bound for pushes: a link the device
+        // doesn't hold says the hello like any other, and its run pulls only
+        // the channels with push on, the ones RFed wakes it for.
+        check(run.contains("let slow = RfedLink.shared.holdsNoLink(nodeHex: node)")
+                  && run.contains("guard !slow || UserPreferences.shared.isChannelPushEnabled(channel) else { continue }"),
+              "a link the device doesn't hold pulls only the channels with push on")
         // Staging, 2026-11-05: closed after each request, a run of channel
         // pulls opened a link per pull over LoRa. A run holds it to its end.
-        check(link.contains("guard holdsNoLink(nodeHex: nodeHex), runs[nodeHex.lowercased()] == nil, csm.slowRouteIdle(destHash: dest),"),
+        check(link.contains("guard holdsNoLink(nodeHex: nodeHex), runs[Self.normal(nodeHex)] == nil, csm.slowRouteIdle(destHash: dest),"),
               "a link the device doesn't hold closes only when no run holds it and no request waits")
         let held = try sourceFile(["Retichat", "Services", "ConnectionStateManager.swift"])
         check(held.contains("await ops.inOneRun {\n                for entry in owed {"), "the sends owed at an ACTIVE edge are one run")
         let distro = try sourceFile(["Retichat", "Services", "RfedDistroClient.swift"])
         check(distro.contains("await RfedLink.shared.holding(nodeHexes: [rfedNode]) {\n            for round in 1...Self.pullRoundsMax {"),
               "a distro pull's pages are one run")
-        let channels = try sourceFile(["Retichat", "Services", "RfedChannelClient.swift"])
-        check(channels.contains("await RfedLink.shared.holding(nodeHexes: toResub.map(\\.rfedNodeHash)) {\n                for channel in toResub {"),
-              "the re-subscribes at start are one run")
+        // The re-subscribes at start are gone (6f0ebd3): the hello's
+        // differences are sent in its run, one run on the node's link.
+        check(hello.contains("await RfedLink.shared.holding(nodeHexes: [node]) { await self.run(node: node, hello: hello) }"),
+              "the hello's subscriptions and pulls are one run")
         check(repository.contains("? Self.wokenPollInterval : pollMinInterval"),
               "woken over a slow route, the casual sync waits six hours")
         check(repository.contains("private static let wokenPollInterval: TimeInterval = 6 * 60 * 60"),
@@ -242,7 +256,7 @@ func testStartUpSyncFollowsTheBinding() {
         // collect in that order, the channels with push on last.
         check(repository.contains("if woken, !force, let collectAll {\n            collectAll(\"the 6-hour check\")"),
               "over a slow route the 6-hour check collects in order")
-        // RFed-spec/Link.md: with a node of protocol version 2 the sync goes on its rfed.link, held
+        // RFed-spec-next RFed.md §8: on the node's rfed.link (the carrier) the sync is held
         // for its three requests; either way it is followed to its end the same way (followSync).
         guard let start = sourceFragment(repository, start: "func syncPropagationNode() async -> Bool {", end: "\n    }\n") else {
             check(false, "extracts the awaited sync")
@@ -259,12 +273,17 @@ func testStartUpSyncFollowsTheBinding() {
         check(sync.contains("while slow || Date() < deadline {") && sync.contains("|| RfedLink.destHash(nodeHex: prefs.effectiveRfedNodeIdentityHash)") && sync.contains("if state == Self.propagationComplete { return true }")
                   && sync.contains("if state < 0 || state >= Self.propagationFailed { return false }"),
               "the collection's sync is awaited to its end, with no deadline of ours over a slow route")
-        check(link.contains("for owner in Self.bindOrder(Array(binders.keys)) where pushes || !pushBinders.contains(owner) {")
-                  && link.contains("if !pushes { collector?(node) }")
-                  && link.contains("let first = [\"channel-queue\", \"propagation\", \"channel\"]"),
-              "a fresh link binds the propagation stream before the channel stream, and one the device doesn't hold collects")
-        check(channels.contains("let pulling = channels.filter { $0.isSubscribed && push.contains(Self.normalizedHex($0.id)) }"),
-              "the collection pulls the channels with push on only")
+        // The link's binders and its collector are gone (6f0ebd3): a device that
+        // holds no link collects by the home node's hello, in James's order
+        // (RfedCollect), and the hello's run brings the Distro and LXMF before
+        // the channels.
+        let collect = try sourceFile(["Retichat", "Services", "RfedCollect.swift"])
+        check(collect.contains("await RfedHello.shared.collect(nodeHex: node)") && !link.contains("collector"),
+              "a device that holds no link collects by the hello, which brings LXMF before the channels")
+        // The collection's channels are the hello run's, with push on only
+        // over a slow route (checked above): RfedCollect no longer calls
+        // RfedChannelClient.pullPushChannels, which has no caller since 6f0ebd3.
+        check(!collect.contains("pullPushChannels"), "the collection pulls the channels by the hello's run")
     } catch {
         check(false, "reads ChatRepository source", String(describing: error))
     }

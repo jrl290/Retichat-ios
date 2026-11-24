@@ -81,6 +81,8 @@ let bridge = read("Retichat/Bridge/RetichatBridge.swift")
 let header = read("Retichat/Bridge/CRetichatFFI.h")
 let rust = read("rust/retichat-ffi/src/lib.rs")
 let app = read("Retichat/RetichatApp.swift")
+let link = read("Retichat/Services/RfedLink.swift")
+let hello = read("Retichat/Services/RfedHello.swift")
 
 // MARK: - The stack and the outbox
 
@@ -357,13 +359,16 @@ func aPostIsPackedWithThePostingIdentityAndRecordedUnderItsHash() {
           "the device's own hash is no longer what a post is filed under")
 }
 
-func subscribingTheStreamPullsAndPushStayTheDevices() {
+func subscribingTheLinkPullsAndPushStayTheDevices() {
     // RFed keys a subscription, a bound link, a deferred bucket and a wake by subscriber hash: under
-    // the distro the devices would steal each other's posts.
+    // the distro the devices would steal each other's posts. Since the move to RFed's version 3
+    // (6f0ebd3) the caller of every request is the link's identity (RFed-spec-next RFed.md §3.1):
+    // rfed.link identifies as this stack's identity, the device's, and no request signs; the
+    // per-channel stream and its signed bind are gone with it.
     let spans: [(String, String, String)] = [
-        ("subscribe", "private func subscribeOnServer(", "/// Parse the subscribe response"),
+        ("subscribe", "private func subscribeOnServer(", "private func loadPersistedChannels() {"),
         ("pull", "func pullDeferred(channel: Channel) async -> Bool {", "// MARK: - Live channel stream receive"),
-        ("stream", "private func buildChannelStreamPayload(", "nonisolated private static func channelStreamResponseOk("),
+        ("hold", "private func reconfigureChannelStreams() {", "private func installRfedLinkHandlers() {"),
         ("unsubscribe", "private func leaveHere(", "// MARK: - Channels and the distro"),
         ("push on", "func enableChannelPush(", "/// Disable push wakeups for a channel"),
         ("push off", "func disableChannelPush(", "// MARK: - Send"),
@@ -374,10 +379,15 @@ func subscribingTheStreamPullsAndPushStayTheDevices() {
         check(!text.contains("postingHandle") && !text.contains("postingIdentity()") && !text.contains("sendingIdentity")
                 && !text.contains("DistroManager.shared.handle"), "\(name) is the device's, not the distro's")
     }
-    check(body(channelClient, "private func subscribeOnServer(", "/// Parse the subscribe response").contains("bridge.identityPublicKey(handle: identityHandle)"),
-          "subscribing signs with the device's identity")
-    check(body(channelClient, "private func leaveHere(", "// MARK: - Channels and the distro").contains("identityHandle: identityHandle"),
-          "the push registration is removed with the device's identity")
+    check(link.contains("destHash: dest, identify: true, paths: [Self.pushChannelDelivery, Self.pushLxmf]"),
+          "rfed.link identifies as the stack's identity, this device")
+    let subscribe = body(channelClient, "private func subscribeOnServer(", "private func loadPersistedChannels() {")
+    check(subscribe.contains("RfedProtocol.request([\"path\": \"/channel/subscribe\", \"channel\": RfedProtocol.hex(channelHashData),")
+            && !subscribe.contains("identityPublicKey(") && !subscribe.contains("msgpackSigned("),
+          "subscribing signs nothing: the caller is the link's identity")
+    let leave = body(channelClient, "private func leaveHere(", "// MARK: - Channels and the distro")
+    check(leave.contains("RfedProtocol.request([\"path\": \"/channel/unsubscribe\",") && !leave.contains("deregisterForChannel("),
+          "leaving unsubscribes on the device's link, and the wake flag goes with the subscription (§4.1)")
 }
 
 func aReceivedPostIsOwnByTheSharedRuleAndOwnPostsAreNeverNotifiedOrCountedAsSenders() {
@@ -549,16 +559,28 @@ func anOwedMessageIsSealedOnceAndItsProofGoesOnlyToTheRfedsOwnNode() {
 
 /// What rfed pushed down a dead link waits for /rfed/pull: an accepted
 /// propagation.stream open pulls it once, as the web and Android do (staging,
-/// 2026-10-06).
-func anAcceptedStreamOpenPullsWhatRfedHeldBack() {
-    let open = body(repository, "private func sendPropagationStreamOpen()", "private static func streamOpenResponseOk")
-    check(open.contains("await RfedDistroClient.shared.pull()"), "an accepted open pulls the distro's deferred queue")
-    check(before(open, "guard Self.streamOpenResponseOk(response) else", "await RfedDistroClient.shared.pull()"),
-          "the pull comes only after the open is accepted")
+/// 2026-10-06). Since the move to RFed's version 3 (6f0ebd3) the stream open is
+/// gone: a push not proved stays queued at the node (RFed-spec-next RFed.md
+/// §3.4, §3.5), each new link's hello lists what waits (§3.2), and the hello's
+/// run pulls it, the Distro's queue first (RfedHello.swift).
+func anAcceptedHelloPullsWhatRfedHeldBack() {
+    check(!repository.contains("sendPropagationStreamOpen") && !repository.contains("/propagation/stream/open"),
+          "no propagation stream open")
+    let ensure = body(link, "func ensure(nodeHex: String) -> Data? {", "/// The link's status")
+    check(ensure.contains("RfedProtocol.setHello(nodeLink: dest, active: true, since: nil) { json in")
+            && ensure.contains("RfedLink.shared.helloAnswered(node: node, json: json)"),
+          "each new link says the hello, and its accepted answer is followed")
+    let run = body(hello, "private func run(node: String, hello: [String: Any]) async {", "/// The differences between")
+    check(before(run, "if first.pullDistros {", "await RfedDistroClient.shared.pull()")
+            && before(run, "await RfedDistroClient.shared.pull()", "for channel in now.pullChannels {")
+            && run.contains("await channels.pullListed(channelHex: channel)"),
+          "the hello's answer pulls the distro's queue when it says so, then the channels it names")
+    check(before(link, "guard answer[\"ok\"] as? Bool == true else {", "helloTaker?(node, answer)"),
+          "the pull comes only after the hello is accepted")
 }
 
 let allTests: [(String, () -> Void)] = [
-    ("an accepted stream open pulls what rfed held back", anAcceptedStreamOpenPullsWhatRfedHeldBack),
+    ("an accepted hello pulls what rfed held back", anAcceptedHelloPullsWhatRfedHeldBack),
     ("the stack starts the outbox after the links are wired and stops it first", theStackStartsTheOutboxAfterTheLinksAreWiredAndStopsItFirst),
     ("only the user's own join, leave and send owe anything", onlyTheUsersOwnJoinLeaveAndSendOweAnything),
     ("the user's own action is the only caller of recordUsersAction", theUsersOwnActionIsTheOnlyCallerOfRecordUsersAction),
@@ -571,7 +593,7 @@ let allTests: [(String, () -> Void)] = [
     ("an interface coming back is the stack's own up-edge, handed to the outbox from one place", anInterfaceComingBackIsTheStacksOwnUpEdgeHandedToTheOutboxFromOnePlace),
     ("the channel screen closes when a sibling leaves", theChannelScreenClosesWhenASiblingLeaves),
     ("a post is packed with the posting identity and recorded under its hash", aPostIsPackedWithThePostingIdentityAndRecordedUnderItsHash),
-    ("subscribing, the stream, pulls and push stay the device's", subscribingTheStreamPullsAndPushStayTheDevices),
+    ("subscribing, the link, pulls and push stay the device's", subscribingTheLinkPullsAndPushStayTheDevices),
     ("a received post is own by the shared rule; own posts are never notified or counted as senders", aReceivedPostIsOwnByTheSharedRuleAndOwnPostsAreNeverNotifiedOrCountedAsSenders),
     ("every C function the Swift wrapper calls is declared and exported", everyCFunctionTheSwiftWrapperCallsIsDeclaredAndExported),
     ("the callbacks the library calls are the signatures Swift declares", theCallbacksTheLibraryCallsAreTheSignaturesSwiftDeclares),
@@ -586,7 +608,7 @@ enum DistroOutboxWiringTests {
         for (name, run) in [("the sources are readable", {
             for (path, text) in [("DistroOutboxRuntime", runtime), ("RfedChannelClient", channelClient), ("RfedDistroClient", distroClient),
                                  ("ChatRepository", repository), ("RetichatBridge", bridge), ("CRetichatFFI.h", header),
-                                 ("retichat-ffi lib.rs", rust), ("RetichatApp", app)] {
+                                 ("retichat-ffi lib.rs", rust), ("RetichatApp", app), ("RfedLink", link), ("RfedHello", hello)] {
                 check(!text.isEmpty, "\(path) is readable from the tests")
             }
         })] + allTests {

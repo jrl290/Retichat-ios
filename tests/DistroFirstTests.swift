@@ -11,9 +11,21 @@
 // is said as cancelled. A port of Retichat-android's DistroFirstResubscribeTest
 // and Retichat-js distro_first.test.mjs.
 //
-// DistroFirst and DistroCodec.notAYes run for real; the wiring needs SwiftData,
-// the FFI and the stack, so it is pinned on the source, as the other wiring
-// tests here do.
+// Since the move to RFed's version 3 (6f0ebd3) the start re-subscribes
+// nothing: each node's hello lists what it holds for the device, and the
+// hello's run (RfedHello.swift, RFed-spec-next RFed.md §3.2) goes in James's
+// order, the Distro first: its registration and announce, its queue pulled
+// and every message applied, then the relays, LXMF, and last the channels,
+// whose differences are reckoned after the Distro's queue and are all that is
+// sent. One run at a time on a node; a hello accepted during a run (a
+// restarted stack's) is run after it. The wiring below pins that run.
+//
+// DistroFirst and DistroCodec.notAYes run for real. Since 6f0ebd3 nothing
+// calls DistroFirst.thenResubscribe (the gate the start's re-subscription
+// waited on) or DistroCodec.notAYes (RfedProtocol.read says a missing answer
+// as "no answer" now): their tests stay only while the helpers do. The wiring
+// needs SwiftData, the FFI and the stack, so it is pinned on the source, as the
+// other wiring tests here do.
 //
 // Run from the workspace root with:
 //
@@ -160,79 +172,109 @@ enum DistroFirstTests {
         check(DistroCodec.describeAnswer(Data(0..<17)) == "17 byte(s): 000102030405060708090a0b0c0d0e0f…", "long answers are cut")
         check(DistroCodec.notAYes("registration", nil) == "RFed did not answer the registration", "registration")
 
-        // The wiring.
-        let channel = read("Retichat/Services/RfedChannelClient.swift")
-        let schedule = body(channel, "private func scheduleResubscribeOnRfedChannelActive() {", "private func resubscribePersistedChannels()")
-        check(schedule.contains("await DistroFirst.thenResubscribe(") && schedule.contains("hasDistro: DistroManager.shared.has,")
-              && schedule.contains("pull: { await RfedDistroClient.shared.pullForStart() },"), "the start's re-subscription is gated on the distro pull")
-        check(before(schedule, "pullForStart()", "waitForRfedReachable(timeoutSecs: 5.0)")
-              && before(schedule, "pullForStart()", "self.resubscribePersistedChannels()"),
-              "the pull comes before the reachability wait and the re-subscription (and with it the push re-registration)")
-        check(schedule.contains("print(\"[RfedChannel] RFed not reachable within 5 s: \\(n) persisted channel(s) not re-subscribed at this start\")"),
-              "an unreachable node is said, not dropped silently")
-        check(channel.components(separatedBy: "scheduleResubscribeOnRfedChannelActive()").count - 1 == 3,
-              "one definition, two calls (start, and startEnded for a restarted stack's start that came first)")
-        let resub = body(channel, "private func resubscribePersistedChannels()", "await MainActor.run")
-        check(resub.contains("RfedNotifyRegistrar.shared.registerForChannel("), "push re-registration is inside the gated re-subscription")
+        // The wiring: the hello's run, the Distro first (6f0ebd3).
+        let hello = read("Retichat/Services/RfedHello.swift")
+        let run = body(hello, "private func run(node: String, hello: [String: Any]) async {", "    /// The differences between")
+        check(before(run, "guard let first = after(node: node, home: home, hello: hello) else { return }",
+                     "await RfedDistroClient.shared.atHello(node: node, listed: listed, unregister: first.unregisterDistros)")
+              && before(run, "await RfedDistroClient.shared.atHello(", "if first.pullDistros {")
+              && before(run, "if first.pullDistros {", "let pulled = await RfedDistroClient.shared.pull()")
+              && before(run, "let pulled = await RfedDistroClient.shared.pull()", "await RfedDistroClient.ingested()"),
+              "the Distro first: its registration and announce, then its queue, every message of it applied")
+        check(before(run, "await RfedDistroClient.ingested()", "await RfedNotifyRegistrar.shared.atHello(")
+              && before(run, "await RfedNotifyRegistrar.shared.atHello(", "if home, first.fetchLxmf, let repository {")
+              && before(run, "if home, first.fetchLxmf, let repository {", "guard let channels, let now = after(node: node, home: home, hello: hello) else { return }"),
+              "then the relays, then LXMF, then the channels (James's order)")
+        check(before(run, "guard let channels, let now = after(", "for channel in now.unsubscribe {")
+              && before(run, "for channel in now.unsubscribe {", "for (channel, wake) in now.subscribe {")
+              && before(run, "for (channel, wake) in now.subscribe {", "for channel in now.pullChannels {")
+              && run.contains("_ = await channels.subscribeListed(channelHex: channel, wake: wake, nodeHex: node)"),
+              "the channels' differences are reckoned after the Distro's queue, so a sibling's leave is applied before any channel is subscribed again")
+        check(hello.contains("\"channels\": channels?.registrations(nodeHex: node) ?? [],"),
+              "the channels compared with the hello's list are this device's at that node")
+        // Every return is said: an answer that waits, one that cannot be reckoned,
+        // a hello the node did not accept.
+        check(hello.contains("if !ready { print(\"[RfedHello] \\(node.prefix(8)): the hello's answer waits for the channel list and the stack\") }")
+              && hello.contains("private var ready: Bool { channelsLoaded && repository?.lxmfClient != nil }")
+              && hello.contains("print(\"[RfedHello] \\(node.prefix(8)): the differences could not be reckoned\")"),
+              "a run that waits for the channel list and the stack, or cannot be reckoned, is said")
+        let link = read("Retichat/Services/RfedLink.swift")
+        check(link.contains("print(\"[RfedLink] \\(node.prefix(8)): hello not accepted (\\(answer[\"reason\"] as? String ?? \"an unreadable answer\"))\")"),
+              "a hello the node did not accept is said, not dropped silently")
+        // A stop under the start (review of 67b8a38): one run at a time on a
+        // node, and a hello accepted during it, a restarted stack's among them,
+        // is run after it, so that hello's run pulls the Distro before it
+        // reckons the channels. The gate's stop count is gone with the gate.
+        check(hello.contains("guard ready, !running.contains(node) else {\n            waiting[node] = answer")
+              && hello.contains("while let hello = next {\n                await RfedLink.shared.holding(nodeHexes: [node]) { await self.run(node: node, hello: hello) }\n                next = waiting.removeValue(forKey: node)"),
+              "one run at a time on a node; a hello accepted meanwhile is run after it")
 
-        // A stop under the start ends it (review of 67b8a38), and the restarted stack's start runs the gate.
-        check(before(schedule, "let stopsAtStart = RfedDistroClient.shared.stackStops", "Task { [weak self] in")
-              && schedule.contains("let stopped = { RfedDistroClient.shared.stackStops != stopsAtStart }")
-              && schedule.contains("stopped: stopped,") && schedule.contains("if !went { self.startEnded() }"),
-              "the gate reads the stop count when it is scheduled and ends on a stop")
-        check(before(schedule, "waitForRfedReachable(timeoutSecs: 5.0)", "guard !stopped() else {")
-              && before(schedule, "guard !stopped() else {", "self.didResubscribeOnActive = true"),
-              "a stop while it waited for RFed ends it too")
-        let ended = body(channel, "private func startEnded() {", "/// Re-subscribe to all channels")
-        check(ended.contains("if stopsAtLastStart == RfedDistroClient.shared.stackStops {") && ended.contains("scheduleResubscribeOnRfedChannelActive()")
-              && ended.contains("didStartNetworkFlows = false"), "the restarted stack's start runs the gate: now, or at its start()")
+        let channel = read("Retichat/Services/RfedChannelClient.swift")
         let startBody = body(channel, "func start() {", "func stop() {")
-        check(before(startBody, "stopsAtLastStart = RfedDistroClient.shared.stackStops", "if !didStartNetworkFlows {"), "each start with an identity records the stop count")
-        // Every return of the re-subscription is said: the gate's line only lets it run.
-        check(!schedule.contains("guard !self.didResubscribeOnActive else { return }")
-              && schedule.contains("print(\"[RfedChannel] The persisted channels' re-subscription ran already in this process: it does not run again at this start\")")
-              && schedule.contains("print(\"[RfedChannel] The stack stopped while this start waited for RFed: \\(n) persisted channel(s) not re-subscribed by it\")"),
-              "the once-per-process return and the stop are said")
-        check(!resub.contains("guard !toResub.isEmpty else { return }") && resub.contains("print(\"[RfedChannel] No persisted channels to re-subscribe at this start\")")
-              && !resub.contains("guard let channelHashData = Data(hexString: channel.id) else { continue }")
-              && resub.contains("Re-subscribe failed for \\(channel.channelName): its stored channel hash is not hex"),
-              "no persisted channels, and a hash that cannot be used, are said")
+        check(before(startBody, "RfedHello.shared.attach(channels: self)", "scheduleResubscribeOnRfedChannelActive()"),
+              "the hello's runs wait for the channel list, which the start hands over")
+        let resub = body(channel, "private func resubscribePersistedChannels()", "/// Hold the link to the node of each subscribed channel")
+        check(resub.contains("print(\"[RfedChannel] No persisted channels to re-subscribe at this start\")")
+              && resub.contains("reconfigureChannelStreams()") && !resub.contains("/channel/subscribe")
+              && !resub.contains("subscribeOnServer("),
+              "the start sends nothing per channel: it holds each node's link, whose hello does the rest; no channels is said")
+        let hold = body(channel, "private func reconfigureChannelStreams() {", "\n    }\n")
+        check(hold.contains("for node in nodes where !RfedLink.shared.holdsNoLink(nodeHex: node) {")
+              && hold.contains("RfedLink.shared.ensure(nodeHex: node)"),
+              "over a slow route no link is held: the next link opened for a request says the hello, or a wake does")
+        check(channel.contains(".map { [Self.normalizedHex($0.id), UserPreferences.shared.isChannelPushEnabled($0.id)] }")
+              && !channel.contains("registerForChannel("),
+              "the push setting goes with the channel as its wake flag (§4.1), in the hello's differences: no push re-registration")
+        let handlers = body(channel, "private func installRfedLinkHandlers() {", "private func loadPersistedMessages()")
+        check(handlers.contains("self?.releaseQueuedPosts()") && !handlers.contains("resubscribe"),
+              "the channel-queue binder releases the queued posts; nothing is re-subscribed on an ACTIVE edge")
+        check(!channel.contains("DistroFirst.thenResubscribe(") && !channel.contains("pullForStart()"),
+              "no start gate: the hello's run orders it")
 
         let distro = read("Retichat/Services/RfedDistroClient.swift")
         let stopped = body(distro, "func onStackStopped() {", "// MARK: - Registration")
         check(before(stopped, "stackStops &+= 1", "epoch &+= 1"), "the stack's stop is counted first")
-        let start = body(distro, "func pullForStart() async -> DistroFirst.PullOutcome {", "nonisolated static func ingested() async {")
-        check(before(start, "Self.importNSEBlobs()", "await pullOutcome()") && before(start, "await pullOutcome()", "await Self.ingested()"),
-              "what the NSE pulled, then RFed's queue, then every blob of both applied")
+        // What the NSE pulled is handed to the blob queue at the stack's start,
+        // before any hello can come, so the run's barrier covers it too.
+        let repo = read("Retichat/Services/ChatRepository.swift")
+        check(body(repo, "func importNSEMessages() {", "let messages = PendingNotification.readAndClearNSEMessages()")
+                .contains("RfedDistroClient.importNSEBlobs()")
+              && body(distro, "nonisolated static func importNSEBlobs() {", "\n    }\n").contains("for blob in blobs { ingestBlob(blob, shownByNSE: true) }")
+              && distro.contains("nonisolated static func ingestBlob(_ blob: Data, shownByNSE: Bool = false) {\n        blobQueue.async {"),
+              "what the NSE pulled goes on the blob queue the run's barrier waits behind")
         let barrier = body(distro, "nonisolated static func ingested() async {", "/// Rounds are sequential")
         check(barrier.contains("blobQueue.async {") && barrier.contains("Task { @MainActor in done.resume() }"),
               "the barrier queues behind the unwraps and their main-actor hand-offs")
         check(!barrier.contains("sleep") && !barrier.contains("asyncAfter"), "a completion signal, never a wait for time")
-        let run = body(distro, "private func runPull(_ k: RegKey, _ dest: Data) async -> DistroFirst.PullOutcome {", "// MARK: - Inbound")
-        check(run.contains("unfinished = \"cancelled: the stack stopped or the distro changed while round \\(round) waited for RFed\""),
+        let pullRun = body(distro, "private func runPull(_ k: RegKey, _ dest: Data) async -> DistroFirst.PullOutcome {", "// MARK: - Inbound")
+        check(pullRun.contains("unfinished = \"cancelled: the stack stopped or the distro changed while round \\(round) waited for RFed\""),
               "a stop under a round is said as cancelled")
-        check(run.contains("unfinished = \"cancelled: the stack stopped or the distro changed before round \\(round)\""), "and before one")
-        check(!run.contains("guard isCurrent(k) else { break }"), "a superseded pull never breaks off without a word")
-        check(!run.contains("status.lastError = \"RFed pull: link not reachable\"") && !run.contains("): link not reachable\")"),
+        check(pullRun.contains("unfinished = \"cancelled: the stack stopped or the distro changed before round \\(round)\""), "and before one")
+        check(!pullRun.contains("guard isCurrent(k) else { break }"), "a superseded pull never breaks off without a word")
+        check(!pullRun.contains("status.lastError = \"RFed pull: link not reachable\"") && !pullRun.contains("): link not reachable\")"),
               "no answer is not called \"link not reachable\"")
+        // The truth rule since 6f0ebd3: app-links reads the answer, and a
+        // missing one reads as "no answer", never as a refusal.
+        let proto = read("Retichat/Services/RfedProtocol.swift")
+        check(proto.contains("guard let answer, !answer.isEmpty else { return [\"ok\": false, \"reason\": \"no answer\"] }"),
+              "no answer reads as \"no answer\"")
         let announce = body(distro, "private func publishAnnounce(", "func republishAnnounce()")
-        check(announce.contains("let said = DistroCodec.notAYes(\"pre-signed announce\", aresp)") && announce.contains("print(\"[Distro] \\(said)\")"),
-              "the announce says no answer or the refusal with what came back")
+        check(announce.contains("let said = \"Distro announce: \\(verdict.reason ?? \"no answer\")\"") && announce.contains("print(\"[Distro] \\(said)\")"),
+              "the announce says no answer or the refusal with the node's reason")
         check(!announce.contains("status.lastError = \"RFed refused the pre-signed announce\""), "never a refusal for no answer")
-        let register = body(distro, "private func register(_ k: RegKey) async {", "private func publishAnnounce(")
-        check(register.contains("fail(k, DistroCodec.notAYes(\"registration\", nil))") && register.contains("fail(k, DistroCodec.notAYes(\"registration\", resp))")
+        let register = body(distro, "private func register(_ k: RegKey, atHello: Bool) async {", "private func publishAnnounce(")
+        check(register.contains("fail(k, \"registration: \\(verdict.reason ?? \"no answer\")\")")
               && !register.contains("fail(k, \"RFed link not reachable\")"), "the registration too")
 
         // An unset hash is the default node: the destinations are unusable only for a set
         // one that is not 32 hex characters, never "no RFed node configured".
         check(distro.contains("private static let noNode = \"the RFed node identity hash set here is not 32 hex characters\"")
-              && distro.contains("print(\"[Distro] pull: \\(Self.noNode)\")") && distro.contains("fail(k, Self.noNode)")
-              && distro.contains("print(\"[Distro] unregister: \\(Self.noNode)\")") && !distro.contains("no RFed node configured"),
+              && distro.contains("print(\"[Distro] pull: \\(Self.noNode)\")") && !distro.contains("no RFed node configured"),
               "an unusable node hash is said as what it is")
 
         // The NSE's twin: a round with no answer, after its path was found, is not "RFed not reachable".
         let nse = read("NotificationService/NSEDistroPull.swift")
-        check(nse.contains("NSLog(\"[NSE-Distro] pull round %d: no answer from RFed (the link did not come up, or the request went unanswered)\", round)")
+        check(nse.contains("NSLog(\"[NSE-Distro] pull round %d: no answer from RFed (%@)\", round, reply[\"reason\"] as? String ?? \"?\")")
               && !nse.contains("NSLog(\"[NSE-Distro] pull round %d: RFed not reachable\", round)"), "the NSE says no answer")
         // The NSE subscribes nothing and registers no channel push: it has no re-subscription to order.
         for file in ["NotificationService/NotificationService.swift", "NotificationService/NSEDistroPull.swift", "NotificationService/NSEChannelPull.swift"] {
@@ -243,25 +285,15 @@ enum DistroFirstTests {
 
         // Over a slow route (DESIGN_PRINCIPLES §1, "LoRa connections", 2026-11-13: an iPad on an
         // RNode waited 5 s for RFed and re-subscribed no channel in the whole run): no 5 s wait.
-        // The start owes the re-subscription, checks RFed, then takes it; otherwise the rfed.link's
-        // next ACTIVE edge (the "channel-queue" binder) runs it through the same distro-first gate.
-        check(before(schedule, "if ConnectionStateManager.shared.rfedRouteIsSlow() {", "self.resubscribeOwed = true")
-              && before(schedule, "self.resubscribeOwed = true", "guard ConnectionStateManager.shared.rfedReachableNow() else {")
-              && before(schedule, "guard ConnectionStateManager.shared.rfedReachableNow() else {", "guard self.resubscribeOwed else {")
-              && before(schedule, "guard self.resubscribeOwed else {", "waitForRfedReachable(timeoutSecs: 5.0)"),
-              "over a slow route the start owes the re-subscription before it checks RFed; a fast route keeps its 5 s")
-        check(schedule.contains("print(\"[RfedChannel] RFed not reachable yet over a slow route: \\(n) persisted channel(s) re-subscribed when the rfed.link comes up\")"),
-              "an owed re-subscription is said")
-        let handlers = body(channel, "private func installRfedLinkHandlers() {", "private func sendChannelStreamConfigForNode(")
-        check(before(handlers, "self?.releaseQueuedPosts()", "self?.resubscribeOwedOnLinkActive()"),
-              "the channel-queue binder runs what is owed on each ACTIVE edge")
-        let owedRun = body(channel, "private func resubscribeOwedOnLinkActive() {", "private func sendChannelStreamConfigForNode(")
-        check(owedRun.contains("guard resubscribeOwed else { return }") && before(owedRun, "resubscribeOwed = false", "Task {")
-              && owedRun.contains("await DistroFirst.thenResubscribe(") && owedRun.contains("pull: { await RfedDistroClient.shared.pullForStart() },")
-              && before(owedRun, "guard !self.didResubscribeOnActive else {", "self.resubscribePersistedChannels()"),
-              "the owed re-subscription runs once, through the start's distro-first gate")
-        let csm = read("Retichat/Services/ConnectionStateManager.swift")
-        check(csm.contains("return appLinkRouteSpeed(destHash: dest) != 1"), "slow means not measured fast")
+        // Since 6f0ebd3 nothing waits for RFed at a start: a node's hello comes when its link is
+        // up, and over a slow route (no link held) its run pulls only the channels with push on.
+        check(link.contains("return ConnectionStateManager.shared.appLinkRouteSpeed(destHash: dest) == 2\n            && RfedNotifyRegistrar.shared.hostsMeshRelay"),
+              "slow: the route measured slow, with this device hosting its wake address")
+        check(run.contains("let slow = RfedLink.shared.holdsNoLink(nodeHex: node)")
+              && run.contains("guard !slow || UserPreferences.shared.isChannelPushEnabled(channel) else { continue }"),
+              "over a slow route the run pulls only the channels with push on")
+        check(!channel.contains("waitForRfedReachable(") && !channel.contains("rfedRouteIsSlow()"),
+              "the start waits for RFed no more")
 
         print("\(checks) checks, \(failures.count) failed")
         if !failures.isEmpty { exit(1) }
