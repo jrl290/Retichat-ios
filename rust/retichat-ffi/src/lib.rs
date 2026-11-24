@@ -21,6 +21,7 @@ pub use lxmf_rust::cffi::*;
 pub use reticulum_rust::cffi::*;
 
 mod distro_direct;
+pub mod rfed;
 mod distro_outbox;
 mod group_status;
 
