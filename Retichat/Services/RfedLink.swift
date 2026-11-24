@@ -59,6 +59,10 @@ final class RfedLink {
     /// `RfedProtocol.read` gives it (§3.2).
     private(set) var hellos: [String: [String: Any]] = [:]
 
+    /// Whether this stack's connection to the home node has been judged
+    /// (§6.5): at each start, by the round trip of its first link there.
+    private var connectionJudged = false
+
     /// What follows an accepted hello (RfedHello, set by the app).
     private var helloTaker: ((String, [String: Any]) -> Void)?
 
@@ -253,14 +257,30 @@ final class RfedLink {
         setUp.removeAll()
         statusListeners.removeAll()
         hellos.removeAll()
+        connectionJudged = false
     }
 
     private func onStatus(node: String, status: UInt8) {
         for handler in Array((statusListeners[node] ?? [:]).values) { handler(status) }
         guard status == 3 else { return }
+        judgeConnection(node: node)
         // The path response before the link carried the node's announces.
         RfedPropagationCarrier.shared.sync(nodeHex: node)
         for owner in binders.keys.sorted() { binders[owner]?(node) }
+    }
+
+    /// §6.5: the first link of this start to the home node says whether the
+    /// connection is a low data rate one, by the round trip Reticulum
+    /// measured as it came up (app-links' route speed, over 1 s slow). Then
+    /// the device hosts its wake address, as with a mesh radio, and its relay
+    /// with no bridge goes to the node. The 1 s only sorts: nothing waits on it.
+    private func judgeConnection(node: String) {
+        guard !connectionJudged, node == Self.normal(UserPreferences.shared.effectiveRfedNodeIdentityHash),
+              let dest = Self.destHash(nodeHex: node) else { return }
+        connectionJudged = true
+        let slow = ConnectionStateManager.shared.appLinkRouteSpeed(destHash: dest) == 2
+        print("[RfedLink] \(node.prefix(8)): \(slow ? "a low data rate connection (round trip over 1 s): this device hosts its wake address" : "a fast connection")")
+        if slow { RfedNotifyRegistrar.shared.hostWake() }
     }
 
     /// The node's answer to the hello on a new link (§3.2). A hello not

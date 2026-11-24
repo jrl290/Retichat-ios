@@ -186,7 +186,8 @@ final class RfedNotifyRegistrar {
 
     // MARK: - The own wake address (§6.5, MeshWake.swift)
 
-    /// Host the wake address with a mesh radio set up: proving every packet
+    /// Host the wake address with a mesh radio set up, or on a low data rate
+    /// connection (RfedLink.judgeConnection): proving every packet
     /// that reaches it, each wake opened with the alias and posted as
     /// `MeshWake.received`. Announced through the radios when it has not been
     /// in the last day. Its relay with no bridge then goes to the node by the
