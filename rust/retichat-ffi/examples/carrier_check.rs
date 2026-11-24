@@ -111,7 +111,9 @@ fn main() {
         },
     );
     rfed_app::set_hello(&node_link, true, None, Arc::new(|json: String| println!("@@{{\"event\":\"hello\",\"answer\":{json}}}")));
-    client.set_propagation_carrier(Some(retichat_ffi::rfed::rfed_carrier(&node_identity))).expect("the carrier");
+    // Until the node's terms are heard (TERMS), no stamp: an upload before
+    // then is refused stamp_invalid, which the router takes as invalid.
+    client.set_propagation_carrier(Some(retichat_ffi::rfed::rfed_carrier(&node_identity, 0))).expect("the carrier");
     client.set_propagation_node(&propagation).expect("the propagation node");
     say(json!({"event": "ready", "delivery": rfed_app::hex(&client.dest_hash), "node_link": rfed_app::hex(&node_link)}));
 
@@ -143,6 +145,14 @@ fn main() {
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 let terms = rfed::heard_propagation(&node_identity);
+                // The cost an upload on the link goes at: for now what LXMF
+                // takes at the node (its cost less its flexibility), until the
+                // standard says where the node gives it.
+                if let Some(terms) = terms {
+                    client
+                        .set_propagation_carrier(Some(retichat_ffi::rfed::rfed_carrier(&node_identity, terms.asks())))
+                        .expect("the carrier at the node's cost");
+                }
                 say(json!({"event": "terms", "ok": terms.is_some(), "asks": terms.map(|t| t.asks()), "cost": terms.map(|t| t.cost)}));
             }
             ["SEND", dest, text @ ..] => {

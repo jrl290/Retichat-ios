@@ -179,10 +179,11 @@ pub extern "C" fn retichat_rfed_hello_again(node_link: *const u8, len: u32) -> i
 /// `node_identity`: its uploads and its message get as requests on the held
 /// link to the node's `rfed.link` (app-links `rfed::carry_upload`,
 /// `rfed::carry_get`), in the terms of LXMF-rust's hook.
-pub fn rfed_carrier(node_identity: &[u8]) -> PropagationCarrier {
+pub fn rfed_carrier(node_identity: &[u8], stamp_cost: u32) -> PropagationCarrier {
     let node_link = rfed::link_address(node_identity);
     PropagationCarrier {
         node: rfed::propagation_address(node_identity).to_vec(),
+        stamp_cost,
         upload: Arc::new(move |pdata: Vec<u8>, done: UploadDone| {
             rfed::carry_upload(
                 &node_link,
@@ -201,18 +202,20 @@ pub fn rfed_carrier(node_identity: &[u8]) -> PropagationCarrier {
 }
 
 /// Carry the router's LXMF propagation on the held link to the node whose
-/// identity hash is `node_identity`; with no node (NULL or 0 bytes) remove the
-/// carrier, and the router links to `lxmf.propagation` as LXMF does. 1 when a
-/// carrier reaches a node after the call, 0 when none does, -1 on error.
+/// identity hash is `node_identity`, each upload stamped at `stamp_cost`, the
+/// cost the node takes an upload at on the link; with no node (NULL or 0
+/// bytes) remove the carrier, and the router links to `lxmf.propagation` as
+/// LXMF does. 1 when a carrier reaches a node after the call, 0 when none
+/// does, -1 on error. Set it again when that cost changes.
 #[no_mangle]
-pub extern "C" fn retichat_rfed_set_carrier(client: u64, node_identity: *const u8, len: u32) -> i32 {
+pub extern "C" fn retichat_rfed_set_carrier(client: u64, node_identity: *const u8, len: u32, stamp_cost: u32) -> i32 {
     let Some(client) = rns::get_handle::<Arc<std::sync::Mutex<LxmfClient>>>(client) else {
         return fail("invalid client handle", -1);
     };
     let node = bytes(node_identity, len);
     let carrier = match node.len() {
         0 => None,
-        16 => Some(rfed_carrier(&node)),
+        16 => Some(rfed_carrier(&node, stamp_cost)),
         _ => return fail("node identity: 16 bytes wanted", -1),
     };
     let set = client.lock().map_err(|e| e.to_string()).and_then(|client| client.set_propagation_carrier(carrier));
