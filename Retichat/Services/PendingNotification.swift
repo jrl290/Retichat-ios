@@ -672,6 +672,44 @@ nonisolated enum PendingNotification {
         return data
     }
 
+    // MARK: - The alias (RFed-spec-next RFed.md §6.1)
+
+    private static let aliasKeyService = "com.newendian.Retichat.rfed.alias"
+
+    private static func aliasKeyQuery() -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: aliasKeyService,
+            kSecAttrAccount as String: "alias",
+            kSecAttrAccessGroup as String: appGroup,
+        ]
+    }
+
+    /// The alias's private key (64 bytes), which the app makes once and the
+    /// NSE opens wakes with, and the keychain's status: errSecItemNotFound
+    /// when none was ever made, another when it cannot be read now.
+    static func readAliasKey() -> (Data?, OSStatus) {
+        var query = aliasKeyQuery()
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var out: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &out)
+        guard status == errSecSuccess, let data = out as? Data, data.count == 64 else {
+            return (nil, status == errSecSuccess ? errSecDecode : status)
+        }
+        return (data, status)
+    }
+
+    /// App side: keep a new alias key. Only where none is kept: an alias is
+    /// never replaced, for the node and the bridge know the device by it.
+    @discardableResult
+    static func storeAliasKey(_ key: Data) -> OSStatus {
+        var add = aliasKeyQuery()
+        add[kSecValueData as String] = key
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        return SecItemAdd(add as CFDictionary, nil)
+    }
+
     /// Where the NSE pulls from: the `rfed.distro.register` destination, and
     /// the RFed node's destinations its path can be seeded from (rfed.node,
     /// the node's lxmf.propagation). RFed does not announce its service

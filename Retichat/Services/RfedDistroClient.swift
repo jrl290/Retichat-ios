@@ -339,9 +339,6 @@ final class RfedDistroClient: ObservableObject {
     private var forgetInProgress = false
     private var pullTask: Task<DistroFirst.PullOutcome, Never>?
     private var pullTaskKey: RegKey?
-    /// Destination whose ACTIVE edge re-runs registerIfNeeded, if armed.
-    private var armedRetryDest: Data?
-    private var armedRetryNode: String?
     private var protectedDataObserver: NSObjectProtocol?
 
     private init() {
@@ -390,8 +387,6 @@ final class RfedDistroClient: ObservableObject {
         ].filter { $0.count == 32 }
     }
 
-    private var unregisterDestHex: String { registerDestHex }
-
     // MARK: - Helpers
 
     private func currentKey() -> RegKey? {
@@ -429,11 +424,12 @@ final class RfedDistroClient: ObservableObject {
         await reloadFromKeychain()
     }
 
-    /// After the stack and ConnectionStateManager are up (Android StackRuntime
-    /// 310-313: RfedDistroClient.registerIfNeeded after the notify registrar).
+    /// After the stack and ConnectionStateManager are up. Nothing is sent
+    /// now: the home node's hello says whether it still holds this device's
+    /// registration under the Distro (RFed-spec-next RFed.md §3.2), and
+    /// RfedHello brings the two in step (`atHello`).
     func onStackStarted(client: LxmfClient) {
         self.client = client
-        registerIfNeeded()
     }
 
     /// Before ConnectionStateManager.deregister (Android shutdownNow:324).
@@ -445,14 +441,16 @@ final class RfedDistroClient: ObservableObject {
         client = nil
         registeredKey = nil
         status = .init()
-        disarm()
         registerAgain = false
         DistroTransferTracker.shared.clear()
     }
 
     // MARK: - Registration
 
-    /// Enrol this device under the loaded distro, once per (key, stack run).
+    /// Enrol this device under the loaded distro at the home node, once per
+    /// (key, stack run), when the node's hello did not list it: after an
+    /// adopt, an import or a new Distro (§5.1). At a start the hello decides
+    /// (`atHello`), so nothing goes before the home node's hello is in.
     ///
     /// One register in flight at a time — the web client's "NEVER REMOVE"
     /// `_registerDistro` guard: concurrent registrations over one link have
@@ -460,6 +458,10 @@ final class RfedDistroClient: ObservableObject {
     func registerIfNeeded() {
         guard !forgetInProgress, client != nil, let k = currentKey() else { return }
         if registeredKey == k { return }
+        guard RfedLink.shared.hellos[rfedNode] != nil else {
+            print("[Distro] registration waits for the home node's hello")
+            return
+        }
         if registerTask != nil {
             if registerTaskKey != k { registerAgain = true }
             return
@@ -467,7 +469,7 @@ final class RfedDistroClient: ObservableObject {
         registerTaskKey = k
         registerTask = Task { [weak self] in
             guard let self else { return }
-            await self.register(k)
+            await self.register(k, atHello: false)
             self.registerTask = nil
             self.registerTaskKey = nil
             if self.registerAgain {
@@ -477,102 +479,121 @@ final class RfedDistroClient: ObservableObject {
         }
     }
 
-    /// Register, then hand RFed the pre-signed announce, then pull.
-    ///
-    /// Android RfedDistroClient.kt:73-102 / web `_registerDistro`. The order is
-    /// load-bearing: registration tells RFed where to fan out; the announce
-    /// (app_data [nil, nil, [0xD0]], SPEC §17.10, written by the Rust side) is
-    /// what makes the address resolvable and marks it a distro. RFed only ever
-    /// learns the distro PUBLIC key, so it cannot mint that announce itself.
-    private func register(_ k: RegKey) async {
-        guard let dest = Data(hexString: registerDestHex), dest.count == 16 else {
-            fail(k, Self.noNode)
+    /// What the home node's hello says of the Distro (§3.2, list 2), brought
+    /// in step: registered there, or registered now; its announce handed in
+    /// when the node holds none, or a day or more after the last (§5.2); a
+    /// registration under a Distro this device no longer holds removed. The
+    /// pull is RfedHello's, after this.
+    func atHello(node: String, listed: [String: Bool], unregister: [String]) async {
+        let node = RfedLink.normal(node)
+        guard node == rfedNode, client != nil else { return }
+        for distro in unregister {
+            let gone = await self.unregister(distroHex: distro)
+            print("[Distro] the node listed a registration under \(distro.prefix(8)), not held here: \(gone ? "removed" : "not removed")")
+        }
+        guard !forgetInProgress, let k = currentKey(), let mine = DistroManager.shared.deliveryHashHex?.lowercased() else { return }
+        guard let holdsAnnounce = listed[mine] else {
+            await register(k, atHello: true)
             return
         }
+        registeredKey = k
+        status.registered = true
+        status.lastError = nil
+        writePullRoute()
+        let dayGone = Date().timeIntervalSince(lastAnnounce(node: node)) >= 24 * 3600
+        if !holdsAnnounce || dayGone {
+            _ = await publishAnnounce(k)
+        } else {
+            status.announced = true
+        }
+    }
+
+    /// Register, then hand the node the Distro's announce; after an adopt or
+    /// a new Distro, then pull. At a hello the pull is RfedHello's.
+    ///
+    /// RFed-spec-next RFed.md §5.1: `/distro/register` [the Distro's public
+    /// key, its signature over this device's public key]; the link's identity
+    /// is the device. The announce (§5.2) is what makes the address
+    /// resolvable and marks it a Distro; the node only ever learns the Distro's
+    /// public key, so it cannot make that announce itself.
+    private func register(_ k: RegKey, atHello: Bool) async {
         guard let client else { return }
-        guard let payload = Self.registerPayload(device: client.identityHandle, distro: k.handle) else {
+        guard let devicePublicKey = RetichatBridge.shared.identityPublicKey(handle: client.identityHandle),
+              let payload = RfedProtocol.distroRegister(distro: k.handle, devicePublicKey: devicePublicKey) else {
             fail(k, "register payload: \(RetichatBridge.shared.rnsLastError() ?? "unknown error")")
             return
         }
-
-        // Arm before the attempt (RfedNotifyRegistrar.swift:77-98 pattern) so
-        // an ACTIVE edge that lands while we check cannot be missed.
-        armRetryOnActive(dest)
-        RfedLink.shared.ensure(nodeHex: rfedNode)
-        guard ConnectionStateManager.shared.appLinkStatus(destHash: dest) == 3 else {
-            // Not an error: the armed handler drives the next attempt when the
-            // link reaches ACTIVE. Status stays "Not yet registered".
-            print("[Distro] register waits for rfed.link ACTIVE")
+        guard RfedLink.shared.status(nodeHex: rfedNode) == 3 else {
+            // Not an error: the next link's hello registers (atHello).
+            RfedLink.shared.ensure(nodeHex: rfedNode)
+            print("[Distro] register waits for the home node's next hello")
             return
         }
-
         let resp = await RfedLink.shared.request(nodeHex: rfedNode, path: "/distro/register", payload: payload)
         guard isCurrent(k) else {
             print("[Distro] register result dropped: superseded")
             return
         }
-        guard let resp else {
-            // Re-arm: the one-shot handler may have fired (and removed itself)
-            // while this request was in flight. No answer is not a refusal, and
-            // the link was ACTIVE when it went: until 2026-10-10 this read "RFed
-            // link not reachable".
-            armRetryOnActive(dest)
-            fail(k, DistroCodec.notAYes("registration", nil))
+        let verdict = RfedProtocol.accepted("/distro/register", resp)
+        guard verdict.ok else {
+            // A refusal, or no answer, waits for the next hello: sending
+            // again at once would be a retry loop.
+            fail(k, "registration: \(verdict.reason ?? "no answer")")
             return
         }
-        guard DistroCodec.isAffirmative(resp) else {
-            // Stays armed, but fires only on the next ACTIVE edge (Android
-            // parity): a refusal while the link stays up waits for that edge
-            // or the next stack start. Retrying at once would be a retry loop.
-            armRetryOnActive(dest)
-            fail(k, DistroCodec.notAYes("registration", resp))
-            return
-        }
-
-        disarm()
         registeredKey = k
         status.registered = true
         status.lastError = nil
         print("[Distro] registered with RFed")
-        // Where the NSE pulls from when a push comes for the distro, and the
-        // node destinations it seeds that path from.
-        PendingNotification.writeDistroPullRoute(PendingNotification.DistroPullRoute(
-            destination: registerDestHex, sources: pullRouteSources))
-
-        // Pre-signed announce (Android publishAnnounce, kt:104-117).
-        guard await publishAnnounce(k, dest) else { return }
-
-        // Drain anything RFed deferred. Pulling right after the announce reply
-        // replaces Android's 7 s PULL_AFTER_REGISTER_MS timer — the reply IS the
-        // readiness event (DESIGN_PRINCIPLES.md §5, §7).
-        await pull()
+        writePullRoute()
+        guard await publishAnnounce(k) else { return }
+        if !atHello {
+            // Whatever waits for a Distro just adopted: the announce's answer
+            // is the readiness event (DESIGN_PRINCIPLES.md §5, §7).
+            await pull()
+        }
     }
 
-    /// Hand RFed the pre-signed distro announce, carrying the Announce
-    /// Display Name (DISPLAY_NAMES.md §2.2). false when no payload could be
-    /// built or the result was superseded; a refusal is recorded in status.
-    private func publishAnnounce(_ k: RegKey, _ dest: Data) async -> Bool {
-        guard let announce = Self.announcePayload(distro: k.handle,
-                                                  announceName: UserPreferences.shared.announceDisplayName) else {
+    /// Where the NSE pulls from when a push comes for the distro, and the
+    /// node destinations it seeds that path from.
+    private func writePullRoute() {
+        PendingNotification.writeDistroPullRoute(PendingNotification.DistroPullRoute(
+            destination: registerDestHex, sources: pullRouteSources))
+    }
+
+    /// When this device last handed the home node a Distro announce (§5.2).
+    private func lastAnnounce(node: String) -> Date {
+        let at = UserDefaults.standard.double(forKey: "rfed_distro_announced_\(node)")
+        return Date(timeIntervalSince1970: at)
+    }
+
+    /// Hand the node a new announce of the Distro Address (§5.2), carrying
+    /// the Announce Display Name (DISPLAY_NAMES.md §2.2) in today's app_data.
+    /// false when none could be made or the result was superseded; a refusal
+    /// is recorded in status.
+    private func publishAnnounce(_ k: RegKey) async -> Bool {
+        guard let appData = RfedProtocol.distroAppData(announceName: UserPreferences.shared.announceDisplayName),
+              let announce = RfedProtocol.distroAnnounce(distro: k.handle, appData: appData, ratchet: nil) else {
             status.announced = false
             status.lastError = "announce payload: \(RetichatBridge.shared.rnsLastError() ?? "unknown error")"
             print("[Distro] \(status.lastError ?? "")")
             return false
         }
-        let aresp = await RfedLink.shared.request(nodeHex: rfedNode, path: "/distro/announce", payload: announce)
+        let node = rfedNode
+        let aresp = await RfedLink.shared.request(nodeHex: node, path: "/distro/announce", payload: announce)
         guard isCurrent(k) else {
             print("[Distro] announce result dropped: superseded")
             return false
         }
-        if DistroCodec.isAffirmative(aresp) {
+        let verdict = RfedProtocol.accepted("/distro/announce", aresp)
+        if verdict.ok {
             status.announced = true
-            print("[Distro] RFed accepted the pre-signed announce")
+            UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "rfed_distro_announced_\(node)")
+            print("[Distro] RFed accepted the Distro's announce")
         } else {
             // Not fatal: registration stands and fan-out still works for anyone
             // who already holds a path; new senders cannot resolve the address.
-            // No answer is said as no answer, a refusal with what came back:
-            // until 2026-10-10 both printed "RFed refused the pre-signed announce".
-            let said = DistroCodec.notAYes("pre-signed announce", aresp)
+            let said = "Distro announce: \(verdict.reason ?? "no answer")"
             status.announced = false
             status.lastError = said
             print("[Distro] \(said)")
@@ -580,57 +601,33 @@ final class RfedDistroClient: ObservableObject {
         return true
     }
 
-    /// The Announce Display Name changed (Settings): the distro's announce
-    /// is pre-signed here and handed to RFed, so hand RFed a new one now,
-    /// as every delivery destination must carry the change (§2.2). Only
-    /// once registered for this stack run: a registration still to come
-    /// sends the new name itself.
+    /// The Announce Display Name changed (Settings): the Distro's announce
+    /// is made here and handed to RFed, so hand RFed a new one now, as every
+    /// delivery destination must carry the change (§2.2, RFed §5.2 "whenever
+    /// what the announce says changes"). Only once registered for this stack
+    /// run: a registration still to come sends the new name itself.
     func republishAnnounce() {
-        guard let k = currentKey(), registeredKey == k,
-              let dest = Data(hexString: registerDestHex), dest.count == 16 else { return }
+        guard let k = currentKey(), registeredKey == k else { return }
         Task { [weak self] in
-            _ = await self?.publishAnnounce(k, dest)
+            _ = await self?.publishAnnounce(k)
         }
     }
 
-    /// One-shot: re-run registerIfNeeded on the next ACTIVE (3) edge of the
-    /// node's rfed.link, then remove itself (fixes Android quirk 3, whose
-    /// handler was never removed and re-registered on every later edge). A
-    /// listener of RfedLink's: the link's one status handler is RfedLink's.
-    private func armRetryOnActive(_ dest: Data) {
-        let node = rfedNode
-        armedRetryDest = dest
-        armedRetryNode = node
-        RfedLink.shared.setStatusListener(nodeHex: node, owner: "distro") { [weak self] s in
-            guard s == 3 else { return }
-            RfedLink.shared.setStatusListener(nodeHex: node, owner: "distro", nil)
-            self?.armedRetryDest = nil
-            self?.armedRetryNode = nil
-            self?.registerIfNeeded()
-        }
-    }
-
-    private func disarm() {
-        guard armedRetryDest != nil else { return }
-        if let node = armedRetryNode { RfedLink.shared.setStatusListener(nodeHex: node, owner: "distro", nil) }
-        armedRetryDest = nil
-        armedRetryNode = nil
-    }
-
-    /// Android RfedDistroClient.kt:119-130. Same payload as register, on the
-    /// unregister destination. True only when RFed affirmed it.
+    /// `/distro/unregister` [Distro Address] (§5.1) at the home node, for the
+    /// Distro of `handle`. True only when RFed affirmed it.
     private func unregister(handle: UInt64) async -> Bool {
-        guard let client else { return false }
-        guard let dest = Data(hexString: unregisterDestHex), dest.count == 16 else {
-            print("[Distro] unregister: \(Self.noNode)")
+        var hash = [UInt8](repeating: 0, count: 16)
+        guard retichat_distro_delivery_hash(handle, &hash, 16) == 16 else {
+            print("[Distro] unregister: no Distro Address for the handle")
             return false
         }
-        guard let payload = Self.registerPayload(device: client.identityHandle, distro: handle) else {
-            print("[Distro] unregister payload: \(RetichatBridge.shared.rnsLastError() ?? "unknown error")")
-            return false
-        }
+        return await unregister(distroHex: Data(hash).hexString)
+    }
+
+    private func unregister(distroHex: String) async -> Bool {
+        guard let payload = RfedProtocol.request(["path": "/distro/unregister", "distro": distroHex]) else { return false }
         let resp = await RfedLink.shared.request(nodeHex: rfedNode, path: "/distro/unregister", payload: payload)
-        return DistroCodec.isAffirmative(resp)
+        return RfedProtocol.accepted("/distro/unregister", resp).ok
     }
 
     // MARK: - Deferred delivery
@@ -710,8 +707,10 @@ final class RfedDistroClient: ObservableObject {
                     print("[Distro] pull \(unfinished ?? "")")
                     break
                 }
-                let resp = await RfedLink.shared.request(nodeHex: rfedNode, path: "/distro/pull",
-                                                         payload: DistroCodec.msgpackNil)
+                // §5.4: `/distro/pull`, answered [true, [message, ...], more]:
+                // every Distro's at once, each message from its Distro Address.
+                guard let request = RfedProtocol.request(["path": "/distro/pull"]) else { break }
+                let resp = await RfedLink.shared.request(nodeHex: rfedNode, path: "/distro/pull", payload: request)
                 guard isCurrent(k) else {
                     // A stop (Settings, the stack's restart), a forget or an adopt while
                     // the round waited: cancelled by it, not failed (the truth rule), and
@@ -729,26 +728,20 @@ final class RfedDistroClient: ObservableObject {
                     print("[Distro] pull round \(round): \(unfinished ?? "")")
                     break
                 }
-                if let code = DistroCodec.pullErrorCode(resp) {
-                    status.lastError = String(format: "RFed pull refused (0x%02X)", code)
-                    unfinished = String(format: "refused (0x%02X)", code)
+                guard let page = RfedProtocol.page("/distro/pull", resp) else {
+                    let reason = RfedProtocol.accepted("/distro/pull", resp).reason ?? "an unreadable answer"
+                    status.lastError = "RFed pull refused: \(reason)"
+                    unfinished = "refused (\(reason))"
                     print("[Distro] pull round \(round): \(status.lastError ?? "")")
                     break
                 }
-                guard let decoded = RfedChannelClient.decodePullResponse(resp) else {
-                    status.lastError = "RFed pull: malformed response"
-                    unfinished = "malformed response (\(resp.count) bytes)"
-                    print("[Distro] pull round \(round): malformed response (\(resp.count) bytes)")
-                    break
-                }
-                print("[Distro] pull round \(round): sent c0, got \(decoded.pairs.count) blob(s), more=\(decoded.morePending)")
-                // The pair's first element is the distro hash; the blob itself
-                // already starts with it (dest(16)|encrypted).
-                for pair in decoded.pairs { Self.ingestBlob(pair.1) }
-                total += decoded.pairs.count
-                more = decoded.morePending
+                print("[Distro] pull round \(round): got \(page.items.count) message(s), more=\(page.more)")
+                // Each message starts with its Distro Address (dest(16)|encrypted).
+                for message in page.items { Self.ingestBlob(message) }
+                total += page.items.count
+                more = page.more
                 if status.lastError?.hasPrefix("RFed pull") == true { status.lastError = nil }
-                if !decoded.morePending { break }
+                if !page.more { break }
             }
         }
         if isCurrent(k) { status.lastPullCount = total }
@@ -1191,7 +1184,6 @@ final class RfedDistroClient: ObservableObject {
         let h = DistroManager.shared.handle
         forgetInProgress = true
         epoch &+= 1
-        disarm()
         registerAgain = false
         // Let any in-flight register land at RFed before the unregister, so
         // RFed never sees register-after-unregister.
@@ -1307,31 +1299,6 @@ final class RfedDistroClient: ObservableObject {
         notice = nil
     }
 
-    // MARK: - FFI payload helpers
-
-    nonisolated private static func registerPayload(device: UInt64, distro: UInt64) -> Data? {
-        var outLen: UInt32 = 0
-        guard let ptr = retichat_distro_register_payload(device, distro, &outLen) else { return nil }
-        let data = Data(bytes: ptr, count: Int(outLen))
-        rns_free_bytes(ptr, outLen)
-        return data.isEmpty ? nil : data
-    }
-
-    /// The Rust side (lxmf_rust::distro::announce_payload) writes the
-    /// app_data [announce_name | nil, nil, [0xD0]] — SF_RFED_DISTRO, SPEC
-    /// §17.10 — with the Announce Display Name (DISPLAY_NAMES.md §2.2),
-    /// cleaned with the announce rules; empty announces nil.
-    nonisolated private static func announcePayload(distro: UInt64, announceName: String) -> Data? {
-        var outLen: UInt32 = 0
-        let name = Data(announceName.utf8)
-        guard let ptr = name.withUnsafeBytes({ buf in
-            retichat_distro_announce_payload(distro, buf.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                                             UInt32(name.count), &outLen)
-        }) else { return nil }
-        let data = Data(bytes: ptr, count: Int(outLen))
-        rns_free_bytes(ptr, outLen)
-        return data.isEmpty ? nil : data
-    }
 }
 
 // MARK: - Message FFI (off the main actor)

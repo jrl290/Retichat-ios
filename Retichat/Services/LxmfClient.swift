@@ -292,19 +292,18 @@ final class LxmfClient: @unchecked Sendable {
 
     // MARK: - Propagation
 
-    /// Carry the router's LXMF propagation (uploads and the message get) over
-    /// the app's rfed.link when the RFed node behind `rfedLinkHash` announces
-    /// protocol version 2 with a propagation stamp cost, and remove the carrier
-    /// otherwise (RFed-spec/Link.md, "LXMF propagation on rfed.link"). The
-    /// router uses it while that node's lxmf.propagation is its propagation
-    /// node. Each request reaches `callback` on a thread of its own and is
-    /// answered with `lxmf_propagation_carrier_complete`. True when installed.
-    func syncRfedCarrier(rfedLinkHash: Data,
-                         callback: lxmf_propagation_carrier_callback_t,
-                         context: UnsafeMutableRawPointer?) -> Bool {
-        rfedLinkHash.withUnsafeBytes { buf -> Bool in
+    /// Carry the router's LXMF propagation (its uploads and its message get) on
+    /// the held link to the RFed node of identity hash `nodeIdentity`, each
+    /// upload stamped at `stampCost`, the cost the node takes an upload at on
+    /// the link (RFed-spec-next RFed.md §8; app-links `rfed::carry_upload`,
+    /// `rfed::carry_get`); nil removes the carrier, and the router links to
+    /// `lxmf.propagation` as LXMF does. True when a carrier reaches a node.
+    @discardableResult
+    func setRfedCarrier(nodeIdentity: Data?, stampCost: UInt32) -> Bool {
+        guard let nodeIdentity else { return retichat_rfed_set_carrier(handle, nil, 0, 0) == 1 }
+        return nodeIdentity.withUnsafeBytes { buf -> Bool in
             let p = buf.baseAddress?.assumingMemoryBound(to: UInt8.self)
-            return lxmf_client_sync_rfed_carrier(handle, p, UInt32(rfedLinkHash.count), callback, context) == 1
+            return retichat_rfed_set_carrier(handle, p, UInt32(nodeIdentity.count), stampCost) == 1
         }
     }
 

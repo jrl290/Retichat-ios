@@ -242,38 +242,79 @@ int32_t lxmf_client_set_message_state_callback(uint64_t client,
                                                 lxmf_message_state_callback_t callback,
                                                 void *context);
 
-#pragma mark - LXMF propagation over rfed.link (RFed-spec/Link.md)
+#pragma mark - RFed's standard, version 3 (RFed-spec-next RFed.md; rust/retichat-ffi/src/rfed.rs)
 
-/// A propagation carrier request: send `data` (msgpack) as a request on
-/// `path` over the app's rfed.link to its RFed node, then answer it once with
-/// `lxmf_propagation_carrier_complete(token, ...)`. Called on a thread of its
-/// own, never under the router's lock; it may block.
-typedef void (*lxmf_propagation_carrier_callback_t)(
-    void *context,
-    uint64_t token,
-    const char *path,
-    const uint8_t *data, uint32_t data_len
-);
+// Bytes as pointer and length, structure as JSON text. A returned string is
+// freed with rns_free_string, returned bytes with rns_free_bytes. NULL or -1:
+// an error, which rns_last_error names. Callbacks run on a thread of the
+// stack's, never the caller's.
 
-/// Carry the router's LXMF propagation (uploads and the message get) over the
-/// app's rfed.link when the RFed node behind `rfed_link_hash` announces
-/// protocol version 2 with a propagation stamp cost; otherwise remove the
-/// carrier, and the router links to lxmf.propagation as before. The router
-/// uses it while that node's lxmf.propagation is its propagation node.
-/// Returns 1 when installed, 0 when not, -1 on error.
-int32_t lxmf_client_sync_rfed_carrier(uint64_t client,
-                                      const uint8_t *rfed_link_hash, uint32_t hash_len,
-                                      lxmf_propagation_carrier_callback_t callback,
-                                      void *context);
+typedef void (*retichat_rfed_json_cb)(void *context, const char *json);
+typedef void (*retichat_rfed_flag_cb)(void *context, int32_t value);
 
-/// The answer to carrier request `token`: the node's response (msgpack), or
-/// NULL when the request failed. Returns 0, or -1 when no request waits.
-int32_t lxmf_propagation_carrier_complete(uint64_t token,
-                                          const uint8_t *response, uint32_t response_len);
-
-/// The protocol version an RFed node announces on `dest_hash` (its rfed.link,
-/// RFed SPEC §12); 0 when unknown.
-uint32_t lxmf_rfed_node_protocol_version(const uint8_t *dest_hash, uint32_t hash_len);
+/// The node of identity hash `node_identity` (16 bytes) as JSON: link,
+/// propagation, heard, name, cost, version, backup, usable, lxmf_asks, lxmf_limit.
+char *retichat_rfed_node(const uint8_t *node_identity, uint32_t len);
+/// The data of the request a JSON object describes, by its "path".
+uint8_t *retichat_rfed_request(const char *object, uint32_t *out_len);
+/// The node's answer to the request on `path`, read into JSON ({"ok": ...}).
+char *retichat_rfed_read(const char *path, const uint8_t *answer, uint32_t len);
+/// A push from the node, read into JSON; "null" when not the standard's form.
+char *retichat_rfed_read_push(const char *path, const uint8_t *data, uint32_t len);
+/// What to send after a hello, from the device's own registrations and the answer.
+char *retichat_rfed_after_hello(const char *own, const char *hello);
+/// /hello on each new held link to `node_link`, after identify; ACTIVE only once
+/// accepted. `since` below 0: none. Set before the link opens.
+int32_t retichat_rfed_set_hello(const uint8_t *node_link, uint32_t len, uint8_t active, int64_t since,
+                                retichat_rfed_json_cb callback, void *context);
+/// Each node whose lxmf.propagation announce is heard with LXMF's terms: its identity hash (hex) to `callback`. One for the process.
+int32_t retichat_rfed_on_propagation_heard(retichat_rfed_json_cb callback, void *context);
+/// The hello, then each request of `requests` (a JSON list), in turn on one link
+/// to `node_link` identified as `device`. BLOCKS up to `ceiling_secs`. JSON.
+char *retichat_rfed_hello_then(const uint8_t *node_link, uint32_t len, uint64_t device,
+                               const char *requests, double ceiling_secs);
+int32_t retichat_rfed_clear_hello(const uint8_t *node_link, uint32_t len);
+/// The hello again on the active held link: 1 when it went, 0 when no link.
+int32_t retichat_rfed_hello_again(const uint8_t *node_link, uint32_t len);
+/// The router's LXMF propagation on the held link to that node, each upload
+/// stamped at `stamp_cost`; no node (NULL, 0) removes it. 1 reaching, 0 not, -1.
+int32_t retichat_rfed_set_carrier(uint64_t client, const uint8_t *node_identity, uint32_t len, uint32_t stamp_cost);
+/// A post's stamp at `cost` (32 bytes); NULL with out_len 0 when the cost is 0.
+uint8_t *retichat_rfed_post_stamp(const uint8_t *channel, const uint8_t *post, uint32_t post_len,
+                                  uint32_t cost, uint32_t *out_len);
+/// The data of /distro/register for the device's public key, under the Distro of identity handle `distro`.
+uint8_t *retichat_rfed_distro_register(uint64_t distro, const uint8_t *device_public_key, uint32_t len,
+                                       uint32_t *out_len);
+/// The app_data of the Distro's announce: [announce name | nil, nil, [0xD0]].
+uint8_t *retichat_rfed_distro_app_data(const uint8_t *announce_name, uint32_t len, uint32_t *out_len);
+/// The data of /distro/announce: a new announce of the Distro Address.
+uint8_t *retichat_rfed_distro_announce(uint64_t distro, const uint8_t *app_data, uint32_t app_data_len,
+                                       const uint8_t *ratchet, uint32_t ratchet_len, uint32_t *out_len);
+/// The data of /distro/sync: the LXMF message for the Distro, marked and stamped at `cost`.
+uint8_t *retichat_rfed_distro_sync(const uint8_t *message, uint32_t len, uint32_t cost, uint32_t *out_len);
+/// A new identity's 64-byte private key into `out_private`, for the alias. 64, or -1.
+int32_t retichat_rfed_new_identity(uint8_t *out_private);
+/// The wake address of the alias (identity handle) as hex.
+char *retichat_rfed_wake_address(uint64_t alias);
+/// A wake as a bridge's push carries it (base64 decoded), opened with the alias;
+/// `home`: the home and backup nodes' link addresses, 16 bytes each.
+char *retichat_rfed_open_wake(uint64_t alias, const uint8_t *encrypted, uint32_t len,
+                              const uint8_t *home, uint32_t home_len);
+/// Host the alias's wake address, proving every packet that reaches it.
+int32_t retichat_rfed_host_wake(uint64_t alias, const uint8_t *home, uint32_t home_len,
+                                retichat_rfed_json_cb callback, void *context);
+/// Announce the hosted wake address on the named interfaces (a name a line; NULL: all up).
+int32_t retichat_rfed_announce_wake(uint64_t alias, const char *interfaces);
+/// /register (`token`) or /unregister (`token` NULL) at the bridge's rfed.push, on a link
+/// identified with the alias. 0 when it went, -1 when not (its key not known).
+int32_t retichat_rfed_bridge_token(const uint8_t *bridge, uint32_t len, uint64_t alias,
+                                   const char *token, const char *environment,
+                                   retichat_rfed_json_cb callback, void *context);
+/// Today's removal of the token filed under `device` (Device Address), one packet to the
+/// bridge's old removal address with a proof asked for; `callback` gets 1 when proved.
+int32_t retichat_rfed_old_token_removal(const uint8_t *bridge, uint32_t len, uint8_t apple,
+                                        const uint8_t *device, uint32_t device_len,
+                                        retichat_rfed_flag_cb callback, void *context);
 
 #pragma mark - LXMF Client Queries
 

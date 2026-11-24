@@ -94,6 +94,7 @@
 				Bridge/LxmfFields.swift,
 				Services/LxmfClient.swift,
 				Services/PendingNotification.swift,
+				Services/RfedProtocol.swift,
 			);
 			target = 1AE372962F81A1CF005F533B /* NotificationService */;
 		};

@@ -96,11 +96,8 @@ class RetichatAppDelegate: NSObject, UIApplicationDelegate {
                 self.beginBackgroundExecution(repository: self.repository)
             }
         }
-        // Over a slow route a link opened for requests, and the 6-hour
-        // check, collect what RFed holds, in order (RfedCollect).
-        RfedLink.shared.setCollector { [weak self] _ in
-            self?.collector.request(why: "rfed.link opened", linkOpened: true)
-        }
+        // The 6-hour check collects what RFed holds, in order (RfedCollect);
+        // a link opened for requests says the hello, which does the same.
         repository.collectAll = { [weak self] why in self?.collector.request(why: why) }
         // A wake RFed sent to this device's own relay over the mesh
         // (MeshWake.swift): it collects what RFed holds, in order, so a
@@ -108,13 +105,15 @@ class RetichatAppDelegate: NSObject, UIApplicationDelegate {
         NotificationCenter.default.addObserver(forName: MeshWake.received, object: nil, queue: .main) { [weak self] note in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                guard let payload = note.userInfo?[MeshWake.payloadKey] as? Data,
-                      let wake = MeshWake.parse(payload) else {
-                    self.launchLog.notice("Mesh wake: unreadable, ignored")
+                guard let opened = note.userInfo?[MeshWake.payloadKey] as? String,
+                      let wake = MeshWake.parse(opened) else {
+                    self.launchLog.notice("Mesh wake: not one this alias opens, ignored")
                     return
                 }
-                guard wake.receiver == self.repository.ownHash else {
-                    self.launchLog.notice("Mesh wake for another receiver, ignored")
+                guard wake.namesHome else {
+                    // RFed-spec-next RFed.md §6.3: a device acts only on a wake
+                    // that names its home or backup node.
+                    self.launchLog.notice("Mesh wake naming another node, ignored")
                     return
                 }
                 // The message's notification is posted under this id when

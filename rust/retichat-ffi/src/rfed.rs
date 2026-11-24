@@ -50,6 +50,21 @@ fn string_out(value: String) -> *mut c_char {
     CString::new(value).map_or(std::ptr::null_mut(), CString::into_raw)
 }
 
+/// `value` as a JSON string.
+fn json_text(value: &str) -> String {
+    let mut out = String::from("\"");
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 fn bytes_out(value: Vec<u8>, out_len: *mut u32) -> *mut u8 {
     if !out_len.is_null() {
         unsafe { *out_len = value.len() as u32 };
@@ -157,6 +172,44 @@ pub extern "C" fn retichat_rfed_set_hello(
     let since = (since >= 0).then_some(since as u64);
     rfed_app::set_hello(&link, active != 0, since, json_callback(callback, context));
     0
+}
+
+/// Call `callback` with the identity hash (hex) of each node whose
+/// `lxmf.propagation` announce is heard with LXMF's terms (§8): the event the
+/// app hands its router the carrier on. One for the process. 0.
+#[no_mangle]
+pub extern "C" fn retichat_rfed_on_propagation_heard(callback: RetichatRfedJsonCallback, context: *mut c_void) -> i32 {
+    rfed_app::on_propagation_heard(json_callback(callback, context));
+    0
+}
+
+/// The hello, then each request of `requests` (a JSON list of objects as
+/// `retichat_rfed_request` takes them), in turn on one link to `node_link`
+/// identified as the identity of handle `device`: for the notification
+/// extension, which holds no link. BLOCKS until the answers come, the link
+/// fails, or `ceiling_secs` pass (the extension's own end, which the system
+/// sets); the result as JSON: `{"ok": true, "answers": [...]}` or `{"ok":
+/// false, "reason"}`.
+#[no_mangle]
+pub extern "C" fn retichat_rfed_hello_then(
+    node_link: *const u8,
+    len: u32,
+    device: u64,
+    requests: *const c_char,
+    ceiling_secs: f64,
+) -> *mut c_char {
+    let Some(device) = identity(device) else { return string_out(r#"{"ok":false,"reason":"invalid device handle"}"#.to_owned()) };
+    let requests = text(requests).unwrap_or_else(|| "[]".to_owned());
+    let (tx, rx) = std::sync::mpsc::sync_channel::<String>(1);
+    let done: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |reply: String| {
+        let _ = tx.try_send(reply);
+    });
+    if let Err(e) = rfed_app::hello_then(&bytes(node_link, len), &device, &requests, done) {
+        return string_out(format!(r#"{{"ok":false,"reason":{}}}"#, json_text(&e)));
+    }
+    let ceiling = std::time::Duration::from_secs_f64(ceiling_secs.max(0.0));
+    let reply = rx.recv_timeout(ceiling).unwrap_or_else(|_| r#"{"ok":false,"reason":"the extension's time ran out"}"#.to_owned());
+    string_out(reply)
 }
 
 /// No hello on new links to `node_link` from now on.
@@ -275,6 +328,15 @@ pub extern "C" fn retichat_rfed_distro_announce(
         Ok(data) => bytes_out(data, out_len),
         Err(e) => fail(e, std::ptr::null_mut()),
     }
+}
+
+/// The app_data of the Distro's announce, which the standard leaves to the
+/// clients (§5.2): today's `[announce name | nil, nil, [SF_RFED_DISTRO]]`, the
+/// name cleaned with the announce rules; none for an empty `announce_name`.
+#[no_mangle]
+pub extern "C" fn retichat_rfed_distro_app_data(announce_name: *const u8, len: u32, out_len: *mut u32) -> *mut u8 {
+    let name = bytes(announce_name, len);
+    bytes_out(lxmf_rust::distro::distro_announce_app_data((!name.is_empty()).then_some(&name[..])), out_len)
 }
 
 /// The data of `/distro/sync`: `message`, the LXMF message for the Distro as

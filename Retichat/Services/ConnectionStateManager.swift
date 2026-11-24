@@ -390,14 +390,9 @@ final class ConnectionStateManager {
             break
         }
 
-        // Wait up to 5 s for ACTIVE.
+        // Up to 5 s for ACTIVE, woken by the link's own status events.
         // NEVER REMOVE EVER — see DESIGN_PRINCIPLES.md §1
-        let deadline = Date().addingTimeInterval(5.0)
-        while Date() < deadline {
-            if client.appLinkStatus(destHash) == 3 { break }
-            try? await Task.sleep(nanoseconds: 100_000_000) // 100 ms
-        }
-        guard client.appLinkStatus(destHash) == 3 else { return nil }
+        guard await awaitAppLinkActive(client: client, destHash: destHash, within: 5.0) else { return nil }
 
         if !usePersistentLink {
             let identityHandle = client.identityHandle
@@ -502,6 +497,35 @@ final class ConnectionStateManager {
         let next = waiters.removeFirst()
         slowRouteTurnWaiters[key] = waiters.isEmpty ? nil : waiters
         next.resume()
+    }
+
+    /// Suspend until the link to `destHash` is ACTIVE: true then, false at
+    /// the bound of DESIGN_PRINCIPLES §1. Woken by the link's status events
+    /// (`_appLinkStatusChanged`), and once at the bound; until 2026-11-24 the
+    /// status was read every 100 ms instead. The status read and the wait's
+    /// registration both run on the main actor, as status events do, so no
+    /// event can slip between them. Waking another caller's wait early does
+    /// no harm: each reads the status again and waits on.
+    private func awaitAppLinkActive(client: LxmfClient, destHash: Data, within seconds: Double) async -> Bool {
+        let key = destHash.hexString
+        let deadline = Date().addingTimeInterval(seconds)
+        var bound: Task<Void, Never>?
+        defer { bound?.cancel() }
+        while true {
+            if client.appLinkStatus(destHash) == 3 { return true }
+            if Date() >= deadline { return false }
+            if bound == nil {
+                bound = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                    guard !Task.isCancelled, let self,
+                          let wakers = self.appLinkStatusWakers.removeValue(forKey: key) else { return }
+                    wakers.forEach { $0.resume() }
+                }
+            }
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                appLinkStatusWakers[key, default: []].append(cont)
+            }
+        }
     }
 
     /// Suspend until the held link to `destHash` is settled by its own
@@ -886,13 +910,11 @@ final class ConnectionStateManager {
             // stays in scope for the lxmf.propagation logic that follows.
             _ = propNode
         }
-        // APNs bridge endpoints. The plist now carries the canonical
-        // `apns.register` and `apns.relay` destination hashes directly.
-        if let registration = ApnsBridgeHashes.apnsRegistration {
-            appendDestination("apns.register", registration)
-        }
-        if let relay = ApnsBridgeHashes.effectiveRelay {
-            appendDestination("apns.relay", relay)
+        // The push bridge's `rfed.push` (RFed-spec-next RFed.md §6.4): the
+        // token goes there, and its key names the old removal address
+        // (§11.4). ApnsTokenRegistrar waits on its readiness.
+        if let bridge = ApnsBridgeHashes.pushBridge {
+            appendDestination("rfed.push", bridge)
         }
 
         if !identityHex.isEmpty {

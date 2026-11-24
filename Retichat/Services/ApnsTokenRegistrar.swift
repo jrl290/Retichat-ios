@@ -2,21 +2,23 @@
 //  ApnsTokenRegistrar.swift
 //  Retichat
 //
-//  Registers this device's APNs token with the apns-bridge `apns.register`
-//  destination.
+//  Registers this device's APNs token with the push bridge in the form of
+//  RFed-spec-next RFed.md §6.4: `/register [token, env]` at the bridge's
+//  `rfed.push`, on a link identified with the alias (RfedNotifyRegistrar),
+//  answered `[true]`. The bridge knows the device only by the alias's wake
+//  address, never by its Device Address.
 //
-//  Protocol payload (msgpack Map sent as APP_LINK DATA):
-//    Payload: msgpack Map
-//      register:   {"subscriber_hash": bin(16),
-//                   "apns_token":      str(64 hex),
-//                   "env":             str("sandbox" | "production")}
+//  Before the first registration in the new form the token is removed in
+//  today's form (§11.4): one packet of `{"subscriber_hash": Device Address}`
+//  to the bridge's old removal address, `apns.unregister`, with Reticulum's
+//  proof asked for. The new form waits for that proof. A removal that is not
+//  proved is written in the log and sent again at the next start, never on a
+//  timer and not on any other action of the user's (James, 2026-11-24: "Yes,
+//  at next start").
 //
-//  The `apns.register` destination hash is loaded from PushBridgeConfig.plist
-//  when available (key `APNSRegistrationDestinationHash`). Without it, APNs
-//  bridge registration is disabled.
-//  Registration is attempted on service start and whenever the APNs token
-//  changes. The send rides AppLinks' DATA path so Rust owns path readiness,
-//  link establishment, and delivery proof handling.
+//  Registration is attempted at each service start and whenever the APNs
+//  token changes. The bridge's address comes from PushBridgeConfig.plist
+//  (`PushBridgeAddress`); without it, push registration is off.
 //
 
 import Foundation
@@ -27,123 +29,116 @@ final class ApnsTokenRegistrar {
 
     private let prefs  = UserPreferences.shared
 
-    /// One per `apns.register` destination (it changes with the bridge config).
-    @MainActor private var registrations: [String: HeldLinkRegistrations] = [:]
+    /// What this run registered (token tag, environment, bridge), and
+    /// whether a step is under way, so a second ask while one runs is taken
+    /// up after it rather than run beside it.
+    @MainActor private var registered: String?
+    @MainActor private var inFlight = false
+    @MainActor private var askedAgain: Data?
 
     private init() {}
 
     // MARK: - Public API
 
-    /// Call after service starts (and identity is known) whenever the APNs token
-    /// or the `apns.register` hash changes.
-    ///
-    /// Owes the bridge this device's token: it is sent on a held link to
-    /// `apns.register` once that link is established, with its delivery
-    /// proof, and owed until then (see `HeldLinkRegistrations`). A token
-    /// already registered in this app run is not sent again.
+    /// Call after the service starts (and the identity is known), and
+    /// whenever the APNs token changes. `subscriberHash` is the Device
+    /// Address, which only the old-form removal names.
+    @MainActor
     func registerIfNeeded(subscriberHash: Data) {
-        guard !prefs.effectiveRfedNodeIdentityHash.isEmpty else {
-            print("[APNsRegistrar] No RFed node configured; skipping APNs registration")
-            return
-        }
         let apnsToken = prefs.apnsDeviceToken
         guard !apnsToken.isEmpty else { return }
-        guard let destHash = ApnsBridgeHashes.apnsRegistration else {
-            print("[APNsRegistrar] PushBridgeConfig.plist missing or invalid; skipping APNs registration")
+        guard let bridge = ApnsBridgeHashes.pushBridge else {
+            print("[APNsRegistrar] PushBridgeConfig.plist has no PushBridgeAddress; no push registration")
             return
         }
-
-        let payload: Data
-        do {
-            payload = try encodeMsgpackRegistration(
-                subscriberHash: subscriberHash,
-                apnsToken: apnsToken,
-                env: Self.currentApsEnvironment()
-            )
-        } catch {
-            print("[APNsRegistrar] msgpack encode error: \(error)")
+        let alias = RfedNotifyRegistrar.shared.aliasHandle
+        guard alias != 0 else {
+            print("[APNsRegistrar] no alias this run: no push registration")
             return
         }
-
+        guard !inFlight else {
+            askedAgain = subscriberHash
+            return
+        }
+        let env = Self.currentApsEnvironment()
         // The token itself stays out of the key, which is logged.
         let tokenTag = SHA256.hash(data: Data(apnsToken.utf8)).prefix(4)
             .map { String(format: "%02x", $0) }.joined()
-        let key = "token \(subscriberHash.hexString.prefix(8))/\(tokenTag)/\(Self.currentApsEnvironment())"
-        Task { @MainActor in
-            let registration = self.registrations[destHash.hexString] ?? {
-                let created = HeldLinkRegistrations(destHash: destHash, app: "apns", aspects: ["register"],
-                                                    ops: LiveHeldLinkOps.shared)
-                self.registrations[destHash.hexString] = created
-                return created
-            }()
-            registration.owe(key: key, payload: payload)
+        let key = "\(tokenTag)/\(env)/\(bridge.hexString.prefix(8))"
+        guard registered != key else { return }
+
+        inFlight = true
+        guard prefs.rfedOldTokenRemoved else {
+            // §11.4: today's removal first, proved by the bridge.
+            let went = RfedProtocol.oldTokenRemoval(bridge: bridge, apple: true, device: subscriberHash) { proved in
+                Task { @MainActor in
+                    self.inFlight = false
+                    if proved {
+                        self.prefs.rfedOldTokenRemoved = true
+                        print("[APNsRegistrar] the bridge proved the token's old-form removal: registering it in the new form")
+                        self.registerIfNeeded(subscriberHash: subscriberHash)
+                    } else {
+                        print("[APNsRegistrar] the token's old-form removal was not proved: it goes again at the next start, and the new form waits for it")
+                        self.takeAskedAgain()
+                    }
+                }
+            }
+            if !went {
+                inFlight = false
+                print("[APNsRegistrar] the token's old-form removal could not be sent yet (\(RetichatBridge.shared.rnsLastError() ?? "unknown error")): it goes once the bridge is heard")
+                waitForBridge(bridge, subscriberHash: subscriberHash)
+            }
+            return
+        }
+        let went = RfedProtocol.bridgeToken(bridge: bridge, alias: alias, token: apnsToken, environment: env) { json in
+            Task { @MainActor in
+                self.inFlight = false
+                let reply = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] ?? [:]
+                if reply["ok"] as? Bool == true {
+                    self.registered = key
+                    print("[APNsRegistrar] the bridge holds the token (\(key))")
+                    RfedNotifyRegistrar.shared.tokenRegistered(at: bridge)
+                } else {
+                    print("[APNsRegistrar] the bridge did not take the token: \(reply["reason"] as? String ?? "no answer"); the next start sends it")
+                }
+                self.takeAskedAgain()
+            }
+        }
+        if !went {
+            inFlight = false
+            print("[APNsRegistrar] the token could not be sent to the bridge yet (\(RetichatBridge.shared.rnsLastError() ?? "unknown error")): it goes once the bridge is heard")
+            waitForBridge(bridge, subscriberHash: subscriberHash)
         }
     }
 
-    // MARK: - msgpack encoding (hand-rolled, no library needed)
+    /// The bridge's path or key is not known yet: once both are (an event of
+    /// ConnectionStateManager's essential paths, whose list has the bridge's
+    /// rfed.push), this asks again. Not a retry: nothing went.
+    @MainActor
+    private func waitForBridge(_ bridge: Data, subscriberHash: Data) {
+        ConnectionStateManager.shared.setEssentialDestinationReadyHandler(destHash: bridge) { [weak self] in
+            ConnectionStateManager.shared.setEssentialDestinationReadyHandler(destHash: bridge, handler: nil)
+            self?.registerIfNeeded(subscriberHash: subscriberHash)
+        }
+        _ = RetichatBridge.shared.transportRequestPath(destHash: bridge)
+    }
+
+    @MainActor
+    private func takeAskedAgain() {
+        guard let subscriberHash = askedAgain else { return }
+        askedAgain = nil
+        registerIfNeeded(subscriberHash: subscriberHash)
+    }
+
+    // MARK: - The environment
     //
-    // Encodes: fixmap(3) {
-    //   "subscriber_hash" => bin8(16 bytes)
-    //   "apns_token"      => str(64 chars)
-    //   "env"             => str("sandbox" | "production")
-    // }
-    //
-    // The `env` field tells the bridge which APNs gateway issued the token.
+    // The `env` tells the bridge which APNs gateway issued the token.
     // Tokens are gateway-scoped: a sandbox token sent through the production
     // gateway returns BadDeviceToken (and vice-versa).  Xcode rewrites the
     // signed `aps-environment` entitlement based on the provisioning profile
     // (development → "development" → sandbox APNs; distribution → "production"
     // → prod APNs), so reading the *runtime* entitlement is the source of
     // truth — not the static value baked into the .entitlements file.
-
-    private func encodeMsgpackRegistration(subscriberHash: Data,
-                                            apnsToken: String,
-                                            env: String) throws -> Data {
-        guard subscriberHash.count == 16 else {
-            throw RegistrarError.badSubscriberHash
-        }
-        guard apnsToken.count == 64,
-              apnsToken.allSatisfy({ "0123456789abcdef".contains($0) }) else {
-            throw RegistrarError.badApnsToken
-        }
-        guard env == "sandbox" || env == "production" else {
-            throw RegistrarError.badEnv
-        }
-
-        var buf = Data()
-
-        // fixmap, 3 entries
-        buf.append(0x83)
-
-        // key: "subscriber_hash" (15 bytes) → fixstr
-        let key1 = "subscriber_hash"
-        buf.append(UInt8(0xa0 | key1.utf8.count))
-        buf.append(contentsOf: key1.utf8)
-        // value: bin8, 16 bytes
-        buf.append(0xc4)
-        buf.append(UInt8(subscriberHash.count))
-        buf.append(contentsOf: subscriberHash)
-
-        // key: "apns_token" (10 bytes) → fixstr
-        let key2 = "apns_token"
-        buf.append(UInt8(0xa0 | key2.utf8.count))
-        buf.append(contentsOf: key2.utf8)
-        // value: str8, 64 bytes
-        buf.append(0xd9)
-        buf.append(UInt8(apnsToken.utf8.count))
-        buf.append(contentsOf: apnsToken.utf8)
-
-        // key: "env" (3 bytes) → fixstr
-        let key3 = "env"
-        buf.append(UInt8(0xa0 | key3.utf8.count))
-        buf.append(contentsOf: key3.utf8)
-        // value: fixstr (env is always ≤ 31 chars: "sandbox" or "production")
-        let envBytes = Array(env.utf8)
-        buf.append(UInt8(0xa0 | envBytes.count))
-        buf.append(contentsOf: envBytes)
-
-        return buf
-    }
 
     /// Returns "sandbox" or "production" based on the runtime
     /// `aps-environment` entitlement embedded in this code-signed binary.
@@ -198,11 +193,6 @@ final class ApnsTokenRegistrar {
         return env
     }
 
-    private enum RegistrarError: Error {
-        case badSubscriberHash
-        case badApnsToken
-        case badEnv
-    }
 }
 
 

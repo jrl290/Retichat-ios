@@ -107,19 +107,25 @@ enum NSEDistroPull {
                 result.failed = true
                 break
             }
-            guard let response = pullRequest(dest: dest, identityHandle: identityHandle,
-                                             timeoutSecs: min(left, 10), ceilingSecs: left) else {
-                // No answer: the path was there, so the link did not come up or the
+            // RFed-spec-next RFed.md §5.4: `/distro/pull` after the hello on
+            // the same link, answered [true, [message, ...], more]; each
+            // message starts with its Distro Address.
+            let reply = RfedProtocol.helloThen(nodeLink: dest, device: identityHandle,
+                                               requests: [["path": "/distro/pull"]], ceiling: left)
+            guard reply["ok"] as? Bool == true, let answers = reply["answers"] as? [[String: Any]], answers.count == 2 else {
+                // No answer: the path was there, so the link did not come up or a
                 // request went unanswered. Until 2026-10-10 this said "RFed not reachable".
-                NSLog("[NSE-Distro] pull round %d: no answer from RFed (the link did not come up, or the request went unanswered)", round)
+                NSLog("[NSE-Distro] pull round %d: no answer from RFed (%@)", round, reply["reason"] as? String ?? "?")
                 result.failed = true
                 break
             }
-            guard let (blobs, more) = NSEDistroPullDecoder.decode(response) else {
-                NSLog("[NSE-Distro] pull round %d: refused or malformed (%d bytes)", round, response.count)
+            guard answers[1]["ok"] as? Bool == true, let items = answers[1]["items"] as? [String] else {
+                NSLog("[NSE-Distro] pull round %d: refused (%@)", round, answers[1]["reason"] as? String ?? answers[0]["reason"] as? String ?? "?")
                 result.failed = true
                 break
             }
+            let blobs = items.compactMap { RfedProtocol.bytes(hex: $0) }
+            let more = answers[1]["more"] as? Bool ?? false
             // Saved before anything else: the pull has drained RFed's queue.
             if !PendingNotification.saveNSEDistroBlobs(blobs) {
                 result.failed = true
@@ -225,13 +231,6 @@ enum NSEDistroPull {
     }
 
     // MARK: - Request
-
-    private static func pullRequest(dest: Data, identityHandle: UInt64, timeoutSecs: Double,
-                                    ceilingSecs: Double) -> Data? {
-        // msgpack nil: a distro pull carries no data
-        linkRequest(dest: dest, aspects: "link", path: "/distro/pull", payload: Data([0xC0]),
-                    identityHandle: identityHandle, timeoutSecs: timeoutSecs, ceilingSecs: ceilingSecs)
-    }
 
     /// One request on a fresh link identified as `identityHandle` (the RFed
     /// pulls take the caller from the link). Shared with NSEChannelPull.

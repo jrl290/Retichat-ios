@@ -350,11 +350,11 @@ class NotificationService: UNNotificationServiceExtension {
         NSLog("[NSE] after requestPropagation, prop state=0x%02x", lxmfClient?.propagationState ?? -1)
 
         // Distro and channel messages wait in RFed's queue, not the
-        // propagation node's: pull them while the sync runs. A push for a
-        // channel names it (apns-bridge payload rfed.channel) and pulls that
-        // channel (NSEChannelPull); any other push pulls the distro
-        // (NSEDistroPull). One of the two, so each has the budget.
-        let channelHex = (request.content.userInfo["rfed"] as? [String: Any])?["channel"] as? String
+        // propagation node's: pull them while the sync runs. A wake for a
+        // channel names it (RFed-spec-next RFed.md §6.3, opened with the
+        // alias) and pulls that channel (NSEChannelPull); any other pulls the
+        // distro (NSEDistroPull). One of the two, so each has the budget.
+        let channelHex = Self.wakeChannel(request.content.userInfo)
         var distro = NSEDistroPull.Result()
         var channelPull = NSEChannelPull.Result()
         if let client = lxmfClient {
@@ -716,5 +716,47 @@ class NotificationService: UNNotificationServiceExtension {
             NSLog("[NSE] content.updating(from:) failed: %@", error.localizedDescription)
             return base
         }
+    }
+}
+
+// MARK: - The wake (RFed-spec-next RFed.md §6.3, §6.4)
+
+extension NotificationService {
+    /// The channel the push's wake names, if it names one. The push carries
+    /// the wake encrypted to this device's alias (`rfed.wake`, base64); the
+    /// alias opens it. A wake that does not open, or that names no node this
+    /// device uses, names no channel: the device acts on no such wake (§6.3).
+    static func wakeChannel(_ userInfo: [AnyHashable: Any]) -> String? {
+        guard let rfed = userInfo["rfed"] as? [String: Any], let wake64 = rfed["wake"] as? String,
+              let encrypted = Data(base64Encoded: wake64), !encrypted.isEmpty else { return nil }
+        let (key, status) = PendingNotification.readAliasKey()
+        guard let key else {
+            NSLog("[NSE] no alias to open the wake with (%d)", status)
+            return nil
+        }
+        let alias = key.withUnsafeBytes { raw -> UInt64 in
+            retichat_identity_from_bytes(raw.baseAddress?.assumingMemoryBound(to: UInt8.self), UInt32(key.count))
+        }
+        guard alias != 0 else { return nil }
+        defer { _ = retichat_identity_destroy(alias) }
+        // The nodes this device uses: its home node (where its Distro pulls)
+        // and the nodes of its channels with push on.
+        var nodes: [Data] = []
+        if let route = PendingNotification.readDistroPullRoute(), let home = NSEDistroPull.hexData(route.destination) {
+            nodes.append(home)
+        }
+        for entry in PendingNotification.readChannelPushDirectory().values {
+            if let node = NSEDistroPull.hexData(entry.pull), !nodes.contains(node) { nodes.append(node) }
+        }
+        guard let wake = RfedProtocol.openWake(alias: alias, encrypted: encrypted, home: nodes),
+              wake["ok"] as? Bool == true else {
+            NSLog("[NSE] the wake did not open with the alias")
+            return nil
+        }
+        guard wake["names_home"] as? Bool == true else {
+            NSLog("[NSE] the wake names a node this device does not use: not acted on")
+            return nil
+        }
+        return wake["channel"] as? String
     }
 }

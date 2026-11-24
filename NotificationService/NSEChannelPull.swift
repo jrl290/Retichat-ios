@@ -2,12 +2,12 @@ import Foundation
 
 // MARK: - Channel pull for a push (2026-09-26)
 //
-// A channel with "Push All Messages" on is woken like LXMF, and the push names
-// the channel (userInfo["rfed"]["channel"], apns-bridge apns.rs build_payload).
-// The blob waits in RFed's deferred queue under this device's identity; only
-// /channel/pull on the channel node's rfed.link, over a link identified as
-// this device, hands it over (until 2026-10-18: /rfed/pull on
-// rfed.channel.pull; RFed-spec Link.md). Until 2026-09-26 the NSE ran only a propagation
+// A channel with "Push All Messages" on is woken like LXMF, and the wake names
+// the channel (RFed-spec-next RFed.md §6.3; opened with the alias in
+// NotificationService). The post waits in RFed's queue for this device; only
+// /channel/pull on the channel node's rfed.link, after the hello, over a link
+// identified as this device, hands it over (§3.5, §4.4; until 2026-10-18:
+// /rfed/pull on rfed.channel.pull). Until 2026-09-26 the NSE ran only a propagation
 // sync and a distro pull, found nothing, and hid the notification (and RFed
 // woke channel subscribers under a key no push token was registered under, so
 // the push never came at all: RFed-rust 7225295).
@@ -83,9 +83,10 @@ enum NSEChannelPull {
             return result
         }
 
-        // msgpack bin(16): the channel, as the app's pull sends it
-        // (RfedChannelClient.pullDeferred, msgpackBin).
-        let payload = Data([0xC4, 0x10]) + channel
+        // RFed-spec-next RFed.md §4.4: `/channel/pull` with the channel, after
+        // the hello on the same link (§3.1), which the link's identity, this
+        // device, says.
+        let pull: [String: Any] = ["path": "/channel/pull", "channel": key]
         // The hash of the distro this device holds, if it holds one (its posts are its own).
         let distroHex = sharedDistroHash().map { $0.map { String(format: "%02x", $0) }.joined() }
         for round in 1...roundsMax {
@@ -95,19 +96,20 @@ enum NSEChannelPull {
                 result.failed = true
                 break
             }
-            guard let response = NSEDistroPull.linkRequest(
-                dest: dest, aspects: "link", path: "/channel/pull", payload: payload,
-                identityHandle: identityHandle, timeoutSecs: min(left, 10), ceilingSecs: left) else {
-                NSLog("[NSE-Channel] pull round %d: RFed not reachable", round)
+            let reply = RfedProtocol.helloThen(nodeLink: dest, device: identityHandle, requests: [pull], ceiling: left)
+            guard reply["ok"] as? Bool == true, let answers = reply["answers"] as? [[String: Any]], answers.count == 2 else {
+                NSLog("[NSE-Channel] pull round %d: RFed not reachable (%@)", round, reply["reason"] as? String ?? "?")
                 result.failed = true
                 break
             }
-            // Same envelope as the distro pull: [[[bin channel, bin blob], ...], more].
-            guard let (blobs, more) = NSEDistroPullDecoder.decode(response) else {
-                NSLog("[NSE-Channel] pull round %d: refused or malformed (%d bytes)", round, response.count)
+            // [true, [post, ...], more]: each post the wire payload after its channel.
+            guard answers[1]["ok"] as? Bool == true, let items = answers[1]["items"] as? [String] else {
+                NSLog("[NSE-Channel] pull round %d: refused (%@)", round, answers[1]["reason"] as? String ?? answers[0]["reason"] as? String ?? "?")
                 result.failed = true
                 break
             }
+            let blobs = items.compactMap { RfedProtocol.bytes(hex: $0) }
+            let more = answers[1]["more"] as? Bool ?? false
             // Saved before anything else: the pull has drained RFed's queue.
             if !PendingNotification.saveNSEChannelBlobs(blobs.map { (channel: channel, blob: $0) }) {
                 result.failed = true

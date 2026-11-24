@@ -67,10 +67,10 @@ nonisolated struct DistroOutboxFailure: Error, LocalizedError {
 }
 
 /// `PropagationPort` over the glue crate: the link AppLinks holds for the
-/// propagation node, and uploads on it. With an RFed node that announces
-/// protocol version 2 that link is the node's rfed.link (RfedPropagationCarrier;
-/// RFed-spec/Link.md, "LXMF propagation on rfed.link"): an upload goes as a
-/// `/propagation/upload` request, its answer `true` is the proof, and a loss
+/// propagation node, and uploads on it. While the router's propagation goes
+/// on the RFed node's rfed.link (RfedPropagationCarrier; RFed-spec-next
+/// RFed.md §5.5, §8) that link is the node's rfed.link: a sealed entry goes as
+/// a `/distro/sync` request, its answer `[true]` is the proof, and a loss
 /// never tears the link down, since it carries every other RFed request.
 nonisolated final class FFIPropagationPort: PropagationPort, @unchecked Sendable {
     private let lock = NSLock()
@@ -139,6 +139,23 @@ nonisolated final class FFIPropagationPort: PropagationPort, @unchecked Sendable
             throw DistroOutboxFailure(message: "the distro's key is not 64 bytes of hex")
         }
         let how = UploadBuild.of(entry, node: node, rfedDerived: rfedDerived)
+        // On the RFed node's link a sealed entry is a Distro Sync message
+        // (RFed-spec-next RFed.md §5.5): the mark, the message as LXMF would
+        // upload it (its Distro Address, then its encrypted part: the sealed
+        // bytes), and LXMF's stamp over both, at what the node's
+        // lxmf.propagation announce asks less its flexibility (§8). The
+        // node hands it to the Distro's other devices and wakes none of them.
+        if let rfed = carrier(), how != .legacy, let sealed = entry.sealed {
+            guard let asks = RfedProtocol.node(identityHex: rfed.node)?.lxmfAsks else {
+                throw DistroOutboxFailure(message: "LXMF's terms at the RFed node are not heard yet")
+            }
+            return try await Task.detached(priority: .utility) { () throws -> Data in
+                guard let data = RfedProtocol.distroSync(message: sealed, cost: UInt32(max(0, asks))) else {
+                    throw DistroOutboxFailure(message: "the Distro Sync message was not made: \(DistroMessageFFI.rnsLastError())")
+                }
+                return data
+            }.value
+        }
         let packed = entry.packed
         let sealed = entry.sealed
         let syncSig = entry.syncSig
@@ -200,27 +217,46 @@ nonisolated final class FFIPropagationPort: PropagationPort, @unchecked Sendable
         return UploadLeft(linkId: started.linkId, resource: started.resource)
     }
 
-    /// `upload` as a `/propagation/upload` request on the RFed node's rfed.link,
-    /// which must be ACTIVE (RFed-spec/Link.md). The node answers once it has
-    /// validated and stored it: `true` is the proof; a refusal or no answer is a
-    /// loss, and the link is kept. Over the link MDU the request goes as a
-    /// Resource, as RNS carries any request.
+    /// `upload` as a request on the RFed node's rfed.link, which must be
+    /// ACTIVE (RFed-spec-next RFed.md §3.3): a Distro Sync message as
+    /// `/distro/sync` (§5.5), anything else as LXMF's upload,
+    /// `/propagation/upload` (§8). The node answers once it has checked and
+    /// stored it: `[true]` is the proof; a refusal or no answer is a loss, and
+    /// the link is kept. Over the link MDU the request goes as a Resource, as
+    /// RNS carries any request.
     private func uploadOnRfedLink(_ rfed: (dest: Data, node: String), upload: Data, sink: UploadSink) -> UploadLeft? {
         guard let link = bridge.propagationLink(node: rfed.dest), link.active else {
             print("[DistroOutbox] upload did not leave: rfed.link is not up")
             return nil
         }
-        let payload = RfedChannelClient.msgpackBin(upload)
+        let sync = Self.isDistroSync(upload)
+        let path = sync ? "/distro/sync" : "/propagation/upload"
+        let payload = sync ? upload : RfedChannelClient.msgpackBin(upload)
         Task { @MainActor in
-            let answer = await RfedLink.shared.request(nodeHex: rfed.node, path: "/propagation/upload", payload: payload)
-            if answer == Data([0xc3]) {
+            let answer = await RfedLink.shared.request(nodeHex: rfed.node, path: path, payload: payload)
+            let verdict = RfedProtocol.accepted(path, answer)
+            if verdict.ok {
                 sink.proved()
             } else {
-                print("[DistroOutbox] upload on rfed.link not proved: \(answer?.hexString ?? "no answer")")
+                print("[DistroOutbox] \(path) on rfed.link not proved: \(verdict.reason ?? "no answer")")
                 sink.lost()
             }
         }
-        return UploadLeft(linkId: link.id, resource: upload.count > Self.rfedLinkMdu)
+        return UploadLeft(linkId: link.id, resource: payload.count > Self.rfedLinkMdu)
+    }
+
+    /// Whether `data`, the data of a request, is a Distro Sync message: a
+    /// bin that starts with the 16 bytes `rfed.distro.sync` (§5.5).
+    static func isDistroSync(_ data: Data) -> Bool {
+        let bytes = [UInt8](data.prefix(5))
+        let header: Int
+        switch bytes.first {
+        case 0xc4: header = 2
+        case 0xc5: header = 3
+        case 0xc6: header = 5
+        default: return false
+        }
+        return data.count >= header + 16 && Data(data.dropFirst(header).prefix(16)) == Data("rfed.distro.sync".utf8)
     }
 
     /// RNS's link MDU: a request larger than this goes as a Resource.
@@ -381,7 +417,8 @@ final class DistroOutboxRuntime: ObservableObject {
         }
         let node = hash16(UserPreferences.shared.effectiveLxmfPropagationHash)
         port.setNode(node, rfedDerived: hash16(UserPreferences.shared.rfedDerivedLxmfPropagationHash))
-        // With a node of protocol version 2 the uploads go on its rfed.link (RfedPropagationCarrier).
+        // While the router's propagation goes on the RFed node's rfed.link, so do the uploads
+        // (RfedPropagationCarrier).
         let rfedNode = UserPreferences.shared.effectiveRfedNodeIdentityHash.lowercased()
         if let node, RfedPropagationCarrier.shared.carries(node), let dest = RfedLink.destHash(nodeHex: rfedNode) {
             port.setRfedLink(dest: dest, node: rfedNode)

@@ -14,6 +14,15 @@ enum ApnsBridgeHashes {
         static let apnsRegistrationHex = "APNSRegistrationDestinationHash"
         /// Hash of the apns-bridge `apns.relay` destination.
         static let apnsRelayHex = "APNSRelayDestinationHash"
+        /// Hash of the push bridge's `rfed.push` destination (RFed-spec-next
+        /// RFed.md §6.4): where the token is registered in the new form, and
+        /// the bridge a relay goes through.
+        static let pushBridgeHex = "PushBridgeAddress"
+    }
+
+    /// The push bridge's `rfed.push` address, nil when none is configured.
+    static var pushBridge: Data? {
+        validatedHex(for: Key.pushBridgeHex).flatMap { Data(hexString: $0) }
     }
 
     private static let config: [String: String] = {

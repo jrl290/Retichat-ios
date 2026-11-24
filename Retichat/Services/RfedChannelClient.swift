@@ -117,21 +117,8 @@ final class RfedChannelClient: ObservableObject {
     /// actually opened, while keeping them live until process teardown.
     private var openedChannelStreamHashes: Set<String> = []
 
-    /// One-shot guard: re-subscribe to persisted channels exactly once
-    /// per app run, the first time the rfed.channel route is reachable.
-    /// Set to true after the first successful re-subscribe pass kicks off.
-    private var didResubscribeOnActive = false
-    /// The start's re-subscription, owed when RFed was not reachable yet over
-    /// a slow route. Whoever takes it runs it: the start itself if RFed is
-    /// reachable after all, else the rfed.link's next ACTIVE edge (the
-    /// "channel-queue" binder, `resubscribeOwedOnLinkActive`).
-    private var resubscribeOwed = false
     private var didLoadPersistedState = false
     private var didStartNetworkFlows = false
-    /// RfedDistroClient.stackStops as the latest start() with an identity saw it:
-    /// equal to the current count, that start came after the latest stop, so the
-    /// restarted stack is running (startEnded).
-    private var stopsAtLastStart: UInt64 = 0
     /// ChannelEntity's own name state is adopted by the device once per process
     /// (adoptLegacyNameState).
     private var legacyNameStateAdopted = false
@@ -203,7 +190,9 @@ final class RfedChannelClient: ObservableObject {
         installRfedLinkHandlers()
 
         guard identityHandle != 0 else { return }
-        stopsAtLastStart = RfedDistroClient.shared.stackStops
+        // The channel list is loaded: the hellos' answers can be reckoned
+        // against it (RfedHello).
+        RfedHello.shared.attach(channels: self)
         if !didStartNetworkFlows {
             didStartNetworkFlows = true
 
@@ -220,7 +209,6 @@ final class RfedChannelClient: ObservableObject {
 
     func stop() {
         didStartNetworkFlows = false
-        didResubscribeOnActive = false
         stopRfedLinkMonitor()
     }
 
@@ -276,6 +264,78 @@ final class RfedChannelClient: ObservableObject {
     /// Pages `pullPushChannels` pulls per channel at most (Android
     /// ACTIVE_EDGE_PULL_PAGES).
     private static let pushPullPages = 8
+
+    // MARK: - What a hello lists (RfedHello)
+
+    /// `/channel/subscribe` for a channel this device has at `nodeHex` that
+    /// the node's hello lists without it, or with another wake flag (§3.2).
+    func subscribeListed(channelHex: String, wake: Bool, nodeHex: String) async -> Bool {
+        guard let channelHashData = Data(hexString: channelHex) else { return false }
+        do {
+            _ = try await subscribeOnServer(channelHashData: channelHashData, rfedNodeIdentityHashHex: nodeHex)
+            print("[RfedChannel] \(channelHex.prefix(8)) subscribed at \(nodeHex.prefix(8)) (wake \(wake)): the hello did not list it so")
+            return true
+        } catch {
+            print("[RfedChannel] \(channelHex.prefix(8)) not subscribed at \(nodeHex.prefix(8)): \(error)")
+            return false
+        }
+    }
+
+    /// `/channel/unsubscribe` for a channel the node's hello lists that this
+    /// device no longer has there (§3.2).
+    func unsubscribeListed(channelHex: String, nodeHex: String) async -> Bool {
+        guard let payload = RfedProtocol.request(["path": "/channel/unsubscribe", "channel": channelHex]) else { return false }
+        let answer = await RfedLink.shared.request(nodeHex: nodeHex, path: "/channel/unsubscribe", payload: payload)
+        let verdict = RfedProtocol.accepted("/channel/unsubscribe", answer)
+        print("[RfedChannel] \(channelHex.prefix(8)) at \(nodeHex.prefix(8)), listed but left here: \(verdict.ok ? "unsubscribed" : "not unsubscribed (\(verdict.reason ?? "no answer"))")")
+        return verdict.ok
+    }
+
+    /// The posts the node's hello says wait under a channel this device has
+    /// (§3.2, list 4), page after page while the node says more.
+    func pullListed(channelHex: String) async {
+        guard let channel = liveChannel(channelHashHex: channelHex), channel.isSubscribed,
+              pullInFlight[Self.normalizedHex(channel.id)] != true else { return }
+        var pages = 0
+        while await pullDeferred(channel: channel) {
+            pages += 1
+            if pages >= Self.pushPullPages { break }
+        }
+    }
+
+    /// §11.1: a channel on a node that announces an old version moves to
+    /// this device's node, where the transition sync brings its posts
+    /// (§11.2; the plan's §5, "Their channels"). Its node is changed here
+    /// only, and the home node's hello subscribes it there.
+    func moveChannels(offOldNode nodeHex: String) {
+        let old = Self.normalizedHex(nodeHex)
+        let home = Self.normalizedHex(UserPreferences.shared.effectiveRfedNodeIdentityHash)
+        guard old != home else { return }
+        let moving = channels.filter { Self.normalizedHex($0.rfedNodeHash) == old }
+        guard !moving.isEmpty else { return }
+        for channel in moving {
+            let hash = channel.id
+            if let ctx = modelContext,
+               let entity = try? ctx.fetch(FetchDescriptor<ChannelEntity>(
+                   predicate: #Predicate { $0.channelHash == hash }
+               )).first {
+                entity.rfedNodeHash = home
+            }
+        }
+        try? modelContext?.save()
+        channels = channels.map { ch in
+            Self.normalizedHex(ch.rfedNodeHash) == old
+                ? Channel(id: ch.id, channelName: ch.channelName, rfedNodeHash: home, lastMessageTime: ch.lastMessageTime,
+                          isSubscribed: ch.isSubscribed, stampCost: ch.stampCost)
+                : ch
+        }
+        print("[RfedChannel] \(moving.count) channel(s) on the old-version node \(old.prefix(8)) moved to this device's node \(home.prefix(8))")
+        reconfigureChannelStreams()
+        if let dest = RfedLink.destHash(nodeHex: home), RfedLink.shared.status(nodeHex: home) == 3 {
+            // The link is up already: the hello again lists what is there now.
+            _ = RfedProtocol.helloAgain(nodeLink: dest)
+        }
+    }
 
     private func enqueuePendingPull(channel: Channel) {
         let normalized = Self.normalizedHex(channel.id)
@@ -497,24 +557,12 @@ final class RfedChannelClient: ObservableObject {
         guard let channelHashData = Data(hexString: channelHashHex),
               RfedLink.destHash(nodeHex: rfedNode) != nil else { return false }
 
-        let pubkey = bridge.identityPublicKey(handle: identityHandle)
-        let sig    = pubkey != nil ? bridge.identitySign(handle: identityHandle, data: channelHashData) : nil
-        let payload: Data
-        if let pk = pubkey, let s = sig {
-            payload = Self.msgpackSigned(value: channelHashData, pubkey: pk, sig: s)
-        } else {
-            payload = Self.msgpackBin(channelHashData)
-        }
+        // RFed-spec-next RFed.md §4.1: `/channel/unsubscribe` with the channel
+        // alone; the caller is the link's identity. Its wake flag goes with it.
+        guard let payload = RfedProtocol.request(["path": "/channel/unsubscribe",
+                                                  "channel": RfedProtocol.hex(channelHashData)]) else { return false }
         Task(priority: .background) {
             _ = await RfedLink.shared.request(nodeHex: rfedNode, path: "/channel/unsubscribe", payload: payload)
-        }
-
-        // Deregister per-channel push notification wakeup.
-        let notifyNode = prefs.effectiveRfedNodeIdentityHash
-        if let channelHashForNotify = Data(hexString: channelHashHex), !notifyNode.isEmpty {
-            RfedNotifyRegistrar.shared.deregisterForChannel(channelHash: channelHashForNotify,
-                                                            nodeHex: notifyNode,
-                                                            identityHandle: identityHandle)
         }
 
         // Remove from DB
@@ -743,64 +791,68 @@ final class RfedChannelClient: ObservableObject {
 
     // MARK: - Per-channel push toggle
 
-    /// Enable push wakeups for a channel: saves the pref and registers with rfed.notify.register.
+    /// Enable push wakeups for a channel: saves the pref, and the channel's
+    /// subscription takes the wake flag (RFed-spec-next RFed.md §4.1: "wake me
+    /// for a post I could not be given live"; there is no relay for a channel).
     func enableChannelPush(channelHashHex: String) {
         UserPreferences.shared.enableChannelPush(channelHashHex)
         publishPushDirectory()
-        guard let channelHashData = Data(hexString: channelHashHex) else { return }
-        let notifyNode = prefs.effectiveRfedNodeIdentityHash
-        guard !notifyNode.isEmpty else { return }
-        RfedNotifyRegistrar.shared.registerForChannel(channelHash: channelHashData,
-                                                       nodeHex: notifyNode,
-                                                       identityHandle: identityHandle)
+        setWakeFlag(channelHashHex: channelHashHex)
     }
 
-    /// Disable push wakeups for a channel: saves the pref and deregisters via rfed.notify.unregister.
+    /// Disable push wakeups for a channel: saves the pref, and the channel's
+    /// subscription drops the wake flag.
     func disableChannelPush(channelHashHex: String) {
         UserPreferences.shared.disableChannelPush(channelHashHex)
         publishPushDirectory()
-        guard let channelHashData = Data(hexString: channelHashHex) else { return }
-        // The node the registration was owed to: deregisterForChannel
-        // forgets the owed or delivered registration under it, so switching
-        // push back on in the same run sends it again (until 2026-09-26 the
-        // wrong hash was passed here and nothing was forgotten).
-        let notifyNode = prefs.effectiveRfedNodeIdentityHash
-        guard !notifyNode.isEmpty else { return }
-        RfedNotifyRegistrar.shared.deregisterForChannel(channelHash: channelHashData,
-                                                         nodeHex: notifyNode,
-                                                         identityHandle: identityHandle)
+        setWakeFlag(channelHashHex: channelHashHex)
+    }
+
+    /// Subscribing again with the push setting changes the wake flag at the
+    /// node (§4.1). A node not reached now gets it at its next hello, whose
+    /// differences send the flag the node lacks (RfedHello).
+    private func setWakeFlag(channelHashHex: String) {
+        guard let channel = channels.first(where: { $0.id == channelHashHex }), channel.isSubscribed,
+              let channelHashData = Data(hexString: channelHashHex) else { return }
+        Task {
+            do {
+                _ = try await subscribeOnServer(channelHashData: channelHashData, rfedNodeIdentityHashHex: channel.rfedNodeHash)
+            } catch {
+                print("[RfedChannel] wake flag of \(channel.channelName) not set now: \(error); its next hello sends it")
+            }
+        }
+    }
+
+    /// What this device has subscribed at `nodeHex`, each channel with its wake
+    /// flag (its push setting), for the hello's differences (§3.2).
+    func registrations(nodeHex: String) -> [[Any]] {
+        let node = Self.normalizedHex(nodeHex)
+        return channels
+            .filter { $0.isSubscribed && Self.normalizedHex($0.rfedNodeHash) == node }
+            .map { [Self.normalizedHex($0.id), UserPreferences.shared.isChannelPushEnabled($0.id)] }
     }
 
     // MARK: - Send
 
-    // ── PoW STAMP CONTRACT (DO NOT BREAK — see config.rs HISTORICAL FAILURE MODES) ──
+    // ── A POST'S STAMP (RFed-spec-next RFed.md §4.2) ──
     //
-    // Wire payload sent to rfed.channel:
-    //     [ channel_id_hash(16) | EC_encrypted_tail | stamp(32) ]
-    //
-    // The rfed node validates the stamp as:
-    //     transient_id = sha256(channel_id_hash || EC_encrypted_tail)
-    //     workblock    = full_hash · expand(16)
-    //     stamp_value(workblock, stamp) >= (stamp_cost - stamp_flexibility)
-    //
-    // The cost we pass to the FFI MUST equal the `stamp_cost` returned by
-    // the rfed node's `/rfed/subscribe` response — that is the only
-    // authoritative value. The cached `Channel.stampCost` may be stale
-    // if the operator changed the node config, so we ALWAYS refresh it
-    // from the server before the first send of a session, and ALWAYS
-    // refresh + retry on a stamp-rejection failure. There is no other
-    // way to learn the cost — rfed announces do not currently carry it.
+    // `/channel/publish` [channel, post, stamp]: the channel is the wire
+    // payload's first 16 bytes, the post the rest, and the stamp is made over
+    // SHA-256(channel | post) with 16 rounds (app-links rfed::post_stamp). The
+    // cost is the node's announced one (its rfed.link announce, §2), or a
+    // VIP's own from the hello's answer. A post refused stamp_invalid asks the
+    // network for the node's announce before another is stamped: the cost may
+    // have changed. The cached `Channel.stampCost` is what the announce said.
 
-    /// Refresh `stampCost` from the server by re-issuing /rfed/subscribe.
-    /// Updates the in-memory `channels` array AND the persisted entity.
-    /// Returns the freshly-fetched value (nil = no stamp required).
+    /// Refresh `stampCost` from the node's announce (§2). Updates the
+    /// in-memory `channels` array AND the persisted entity. Returns the
+    /// value (nil = no stamp required).
     @discardableResult
     private func refreshStampCost(for channel: Channel) async throws -> Int? {
-                guard let channelHashData = Data(hexString: channel.id) else {
+        guard Data(hexString: channel.id) != nil else {
             throw ChannelError.invalidRfedNode
         }
-        let fresh = try await subscribeOnServer(channelHashData: channelHashData,
-                                                                                                 rfedNodeIdentityHashHex: channel.rfedNodeHash)
+        let fresh = RfedLink.shared.postCost(nodeHex: channel.rfedNodeHash)
         if fresh != channel.stampCost {
             print("[RfedChannel] stampCost refreshed for \(channel.channelName): \(channel.stampCost.map(String.init) ?? "nil") → \(fresh.map(String.init) ?? "nil")")
         }
@@ -938,6 +990,7 @@ final class RfedChannelClient: ObservableObject {
             }
         }
 
+        let costTried = RfedLink.shared.postCost(nodeHex: liveChannel.rfedNodeHash)
         switch await trySend(content: content, toChannel: liveChannel, optimisticId: optimisticId,
                              postingHex: postingHex, postingHandle: postingHandle) {
         case .sent:
@@ -956,11 +1009,17 @@ final class RfedChannelClient: ObservableObject {
             if requeueIfLinkDown(optimisticId: optimisticId, channel: liveChannel) { return }
         }
 
-        // Step 2: a single retry after forcing a stampCost refresh.  This
-        // covers the edge case where the operator changed the cost mid-session.
-        // A post the first try packed goes again as it was packed
-        // (packedPosts), stamped at the refreshed cost.
-        print("[RfedChannel] SEND failed once — refreshing stampCost and retrying")
+        // Step 2: a second send only at a cost other than the first's: the
+        // node's announce (§2) may have changed it mid-session. A post the
+        // first try packed goes again as it was packed (packedPosts), stamped
+        // at the new cost. At the same cost it would only be refused again.
+        guard RfedLink.shared.postCost(nodeHex: liveChannel.rfedNodeHash) != costTried else {
+            print("[RfedChannel] SEND failed at the node's cost \(costTried.map(String.init) ?? "none"); not sent again")
+            if requeueIfLinkDown(optimisticId: optimisticId, channel: liveChannel) { return }
+            markOptimisticFailed(optimisticId: optimisticId, channelHash: channel.id)
+            return
+        }
+        print("[RfedChannel] SEND failed once; the node's cost has changed, sending at it")
         do {
             _ = try await refreshStampCost(for: liveChannel)
             stampCostRefreshedThisSession.insert(liveChannel.id)
@@ -1142,20 +1201,20 @@ final class RfedChannelClient: ObservableObject {
         let lxmfData = post.wirePayload
         let tsMs = post.timestampMs
 
-        // The stamp alone is computed on every send, over the same wire
-        // payload, at the channel's stamp cost now: the retry after a refusal
-        // follows a stampCost refresh.
-        var payload = lxmfData
-        if let cost = channel.stampCost, cost > 0 {
-            // The rfed node REQUIRES a stamp at this cost. If FFI returns
-            // nil it means the PoW search exhausted its iteration cap — we
-            // refuse to ship a packet we know will be rejected.
-            guard let stamp = bridge.channelComputeStamp(payload: payload, cost: Int32(cost)) else {
-                print("[RfedChannel] STAMP COMPUTE FAILED for cost=\(cost): \(bridge.lastError() ?? "unknown") — aborting send")
-                return .failed
-            }
-            payload += stamp
-            print("[RfedChannel] stamp computed (cost=\(cost), stamp_bytes=\(stamp.count), payload_bytes=\(payload.count))")
+        // §4.2: the stamp alone is computed on every send, over the same
+        // channel and post, at the cost that applies now.
+        let channelPart = Data(lxmfData.prefix(16))
+        let postPart = Data(lxmfData.dropFirst(16))
+        let cost = RfedLink.shared.postCost(nodeHex: channel.rfedNodeHash) ?? 0
+        guard let stamp = RfedProtocol.postStamp(channel: channelPart, post: postPart, cost: UInt32(max(0, cost))) else {
+            print("[RfedChannel] STAMP COMPUTE FAILED for cost=\(cost) — aborting send")
+            return .failed
+        }
+        let stampValue: Any = stamp.map { RfedProtocol.hex($0) } ?? NSNull()
+        guard let payload = RfedProtocol.request(["path": "/channel/publish", "channel": RfedProtocol.hex(channelPart),
+                                                  "post": RfedProtocol.hex(postPart), "stamp": stampValue]) else {
+            print("[RfedChannel] Send failed: the publish request could not be made")
+            return .failed
         }
 
         guard RfedLink.destHash(nodeHex: channel.rfedNodeHash) != nil else {
@@ -1166,19 +1225,19 @@ final class RfedChannelClient: ObservableObject {
         // as `dispatchVerifiedLxmf` makes it.
         let canonicalId = (Data(hexString: post.postingHex) ?? Data()).hexString
             + String(format: "%016llx", tsMs)
-        // A request on rfed.link, answered [ok, reason] (RFed-spec Link.md):
-        // until 2026-10-18 the post went as DATA on rfed.channel, whose proof
-        // said only that the packet arrived, never whether rfed took it. The
-        // request's data is a msgpack value, so the post goes as a bin: bare,
-        // its bytes are read as msgpack and re-encoded (Reticulum-rust
-        // link.rs keeps only a bin's bytes), and rfed gets a changed post.
+        // A request on rfed.link, answered [true] or [false, reason] (§3.3).
         postsAwaitingAnswer[canonicalId] = optimisticId
         let answer = await RfedLink.shared.request(nodeHex: channel.rfedNodeHash, path: "/channel/publish",
-                                                   payload: Self.msgpackBin(payload))
+                                                   payload: payload)
         // An echo that came first took the entry: it came from RFed, so RFed
         // has the post, whatever the answer says.
         let echoed = postsAwaitingAnswer[canonicalId] == nil
-        if let refusal = Self.publishRefusal(answer) {
+        let verdict = RfedProtocol.accepted("/channel/publish", answer)
+        if verdict.reason == "stamp_invalid" {
+            // §4.2: the cost may have changed; the node's announce says.
+            RfedLink.shared.askForAnnounce(nodeHex: channel.rfedNodeHash)
+        }
+        if !verdict.ok, let refusal = verdict.reason {
             guard echoed else {
                 print("[RfedChannel] Send failed: rfed answered \(refusal)")
                 // No answer is not a refusal: rfed may have taken the post and
@@ -1301,32 +1360,25 @@ final class RfedChannelClient: ObservableObject {
             Task { @MainActor in self.pullInFlight[channelKey] = false }
         }
 
-        // On rfed.link, which identified as this device before ACTIVE (the
-        // pull authenticates by link identity, Link.md "Identify").
+        // RFed-spec-next RFed.md §4.4: `/channel/pull` with the channel, on the
+        // link whose identity is the caller, answered [true, [post, ...], more].
         // NEVER REMOVE EVER — see DESIGN_PRINCIPLES.md §1
-        let response = await RfedLink.shared.request(nodeHex: nodeKey, path: "/channel/pull",
-                                                     payload: Self.msgpackBin(channelHashData))
-
-        guard let data = response else {
-            print("[RfedChannel] PULL: rfed.link /channel/pull failed or no response within 5 s")
+        guard let payload = RfedProtocol.request(["path": "/channel/pull", "channel": RfedProtocol.hex(channelHashData)]) else {
             return false
         }
-
-        guard let decoded = Self.decodePullResponse(data) else {
-            print("[RfedChannel] PULL: malformed response (\(data.count) bytes)")
+        let response = await RfedLink.shared.request(nodeHex: nodeKey, path: "/channel/pull", payload: payload)
+        guard let page = RfedProtocol.page("/channel/pull", response) else {
+            print("[RfedChannel] PULL: \(RfedProtocol.accepted("/channel/pull", response).reason ?? "refused")")
             return false
         }
-        let (pairs, morePending) = decoded
-        print("[RfedChannel] PULL: drained \(pairs.count) blob(s), more_pending=\(morePending)")
-
-        for (channelHashData, blob) in pairs {
+        print("[RfedChannel] PULL: drained \(page.items.count) post(s), more=\(page.more)")
+        for post in page.items {
             await MainActor.run {
-                _ = self.dispatchBlob(channelHashHex: channelHashData.hexString, blob: blob)
+                _ = self.dispatchBlob(channelHashHex: channelKey, blob: post)
             }
         }
-
-        await MainActor.run { self.canPullMore[channelKey] = morePending }
-        return morePending
+        await MainActor.run { self.canPullMore[channelKey] = page.more }
+        return page.more
     }
 
     // MARK: - Live channel stream receive
@@ -1335,31 +1387,19 @@ final class RfedChannelClient: ObservableObject {
     /// for the answer: true when this device now holds the post (stored, or
     /// held already), false when it was dropped (RFed-spec Link.md "The
     /// response is the delivery proof").
-    nonisolated func onRfedBlob(_ blob: Data) -> Bool {
-        // Blob format from server: channel_hash(16) | inner_blob(*)
-        print("[RfedChannel] onRfedBlob total_bytes=\(blob.count)")
-        guard blob.count > 16 else {
-            print("[RfedChannel] onRfedBlob DROPPED: too short (\(blob.count) bytes)")
+    nonisolated func onRfedBlob(_ data: Data) -> Bool {
+        // RFed-spec-next RFed.md §3.4: `/channel/delivery` [channel, post]. A
+        // push not of that form the link has refused already (`invalid`).
+        guard let push = RfedProtocol.readPush("/channel/delivery", data),
+              let channelHashHex = push["channel"] as? String,
+              let inner = (push["post"] as? String).flatMap({ RfedProtocol.bytes(hex: $0) }) else {
+            print("[RfedChannel] /channel/delivery DROPPED: not [channel, post] (\(data.count) bytes)")
             return false
         }
-        let channelHashData = blob.prefix(16)
-        let innerBlob = blob.dropFirst(16)
-
-        // Distro fan-out shares /delivery with channels, told apart only by
-        // the 16-byte prefix: the distro's lxmf.delivery hash instead of a
-        // channel hash (RFed distro_fanout tier 3). Mirrors Android
-        // RfedChannelClient.dispatchInboundBlob and web _handleChannelPacket →
-        // _handleDistroBlob.
-        if let distroHash = DistroManager.shared.deliveryHash, channelHashData == distroHash {
-            print("[RfedChannel] onRfedBlob distro prefix → RfedDistroClient inner_bytes=\(innerBlob.count)")
-            return RfedDistroClient.ingestBlobAnswering(Data(innerBlob))
-        }
-        let channelHashHex = channelHashData.hexString
-        print("[RfedChannel] onRfedBlob channel_hash=\(channelHashHex) inner_bytes=\(innerBlob.count)")
+        print("[RfedChannel] /channel/delivery channel_hash=\(channelHashHex) post_bytes=\(inner.count)")
 
         // The link worker waits here for the main actor: it holds no lock
         // (Reticulum-rust link.rs runs each request handler on its own thread).
-        let inner = Data(innerBlob)
         return DispatchQueue.main.sync {
             MainActor.assumeIsolated { self.dispatchBlob(channelHashHex: channelHashHex, blob: inner) }
         }
@@ -1585,65 +1625,32 @@ final class RfedChannelClient: ObservableObject {
         }
     }
 
-    /// Returns the rfed node's stamp_cost (nil = no stamp required).
+    /// `/channel/subscribe` `[channel, wake]` on the node's rfed.link
+    /// (RFed-spec-next RFed.md §4.1): the caller is the link's identity, and the
+    /// wake flag is the channel's push setting. Returns the cost of a post the
+    /// node announces (§2, §4.2; nil = none asked): no answer carries it now.
     @discardableResult
     private func subscribeOnServer(channelHashData: Data,
                                    rfedNodeIdentityHashHex: String) async throws -> Int? {
-        // Payload: fixarray-3 [bin(16) channel_hash, bin(64) pubkey, bin(64) sig]
-        // sig = Ed25519(channel_hash). Server derives subscriber_hash from pubkey and
-        // verifies the signature — no timing dependency on IDENTIFY.
-        guard let pubkey = bridge.identityPublicKey(handle: identityHandle),
-              let sig    = bridge.identitySign(handle: identityHandle, data: channelHashData) else {
-            throw ChannelError.subscribeFailed("failed to sign subscribe payload")
-        }
-        let payload = Self.msgpackSigned(value: channelHashData, pubkey: pubkey, sig: sig)
-
         guard RfedLink.destHash(nodeHex: rfedNodeIdentityHashHex) != nil else {
             throw ChannelError.invalidRfedNode
         }
-
-        // On rfed.link (RFed-spec Link.md). AppLinks owns the path race and
-        // link establishment. NEVER REMOVE EVER — see DESIGN_PRINCIPLES.md §1
+        let wake = UserPreferences.shared.isChannelPushEnabled(RfedProtocol.hex(channelHashData))
+        guard let payload = RfedProtocol.request(["path": "/channel/subscribe", "channel": RfedProtocol.hex(channelHashData),
+                                                  "wake": wake]) else {
+            throw ChannelError.subscribeFailed("the subscribe request could not be made")
+        }
+        // AppLinks owns the path race and link establishment, and the link is
+        // handed out only once its hello is answered (§3.1).
+        // NEVER REMOVE EVER — see DESIGN_PRINCIPLES.md §1
         let response = await RfedLink.shared.request(nodeHex: rfedNodeIdentityHashHex,
                                                      path: "/channel/subscribe", payload: payload)
-
-        guard let resp = response else {
-            throw ChannelError.subscribeFailed(
-                "rfed.link /channel/subscribe failed or no response within 5 s")
+        let verdict = RfedProtocol.accepted("/channel/subscribe", response)
+        guard verdict.ok else {
+            throw ChannelError.subscribeFailed("rfed.link /channel/subscribe: \(verdict.reason ?? "no answer")")
         }
-        let stampCost: Int? = Self.parseSubscribeResponse(resp)
-        guard stampCost != nil || resp.first == 0xc3 || resp.first == 0x92 || resp.first == 0x91 else {
-            throw ChannelError.subscribeFailed("unexpected response: \(resp.hexString)")
-        }
-        return stampCost
+        return RfedLink.shared.postCost(nodeHex: rfedNodeIdentityHashHex)
     }
-
-    /// Parse the subscribe response: `[bool, stamp_cost_or_nil]` or legacy `true`.
-    /// Returns nil on failure or when stamp is disabled (nil in msgpack).
-    private static func parseSubscribeResponse(_ data: Data) -> Int? {
-        // Legacy: bare 0xc3 = msgpack true (no stamp info, server pre-stamp_cost feature)
-        if data.count == 1, data.first == 0xc3 { return nil }
-        // New format: fixarray of 2 elements [bool, stamp_cost_or_nil]
-        //   byte 0 = 0x92 (fixarray-2)
-        //   byte 1 = bool (0xc3 true / 0xc2 false)
-        //   byte 2+ = stamp_cost (msgpack int or nil)
-        guard data.count >= 3, data[0] == 0x92 else { return nil }
-        let costByte = data[2]
-        // msgpack nil
-        if costByte == 0xc0 { return nil }
-        // Positive fixint: 0x00..0x7f
-        if costByte & 0x80 == 0 { return Int(costByte) }
-        // uint8: 0xcc <value>
-        if costByte == 0xcc, data.count >= 4 { return Int(data[3]) }
-        // uint16: 0xcd <hi> <lo>
-        if costByte == 0xcd, data.count >= 5 { return Int(data[3]) << 8 | Int(data[4]) }
-        // uint32: 0xce <b0> <b1> <b2> <b3>
-        if costByte == 0xce, data.count >= 7 {
-            return Int(data[3]) << 24 | Int(data[4]) << 16 | Int(data[5]) << 8 | Int(data[6])
-        }
-        return nil
-    }
-
 
     private func loadPersistedChannels() {
         guard let ctx = modelContext else { return }
@@ -1683,95 +1690,21 @@ final class RfedChannelClient: ObservableObject {
         publishPushDirectory()
     }
 
-    /// Re-subscribe to every persisted-subscribed channel once the rfed.channel
-    /// route is reachable. Idempotent so reconnect storms don't spam the node.
+    /// At a start, hold the link to each subscribed channel's node: its
+    /// hello brings the node and this device in step (RfedHello), the
+    /// Distro's queue first (DESIGN_PRINCIPLES §5), and nothing is sent per
+    /// channel. Over a slow route the links are not held (RfedLink.holdsNoLink):
+    /// the next link opened for a request says the hello, or a wake does.
     /// NEVER REMOVE EVER — see DESIGN_PRINCIPLES.md §1
-    ///
-    /// With a distro, its queue first (DistroFirst, DESIGN_PRINCIPLES §5): what
-    /// the NSE pulled and RFed's queue are applied, a sibling's leave included,
-    /// before any channel is subscribed again or has its push registered again
-    /// (the loop below does both). Until 2026-10-10 this ran beside
-    /// RfedDistroClient's pull after its registration, unsynchronised, so a
-    /// channel left on another device could be subscribed here and only then
-    /// left. The pull's outcome, whatever it is, is the event: said, and the
-    /// re-subscription may run.
-    ///
-    /// A stop under it (Settings → Apply: stopService, then startService) ends
-    /// this start instead (review of 67b8a38): its stack is gone, and on the
-    /// restarted one it would race that stack's own pull. startEnded hands the
-    /// re-subscription to the restarted stack's start, with its own pull first.
     private func scheduleResubscribeOnRfedChannelActive() {
-        let stopsAtStart = RfedDistroClient.shared.stackStops
-        Task { [weak self] in
-            guard let self else { return }
-            let stopped = { RfedDistroClient.shared.stackStops != stopsAtStart }
-            let went = await DistroFirst.thenResubscribe(
-                hasDistro: DistroManager.shared.has,
-                pull: { await RfedDistroClient.shared.pullForStart() },
-                stopped: stopped,
-                say: { line, _ in print("[RfedChannel] \(line)") }
-            ) {
-                // Every return is said (the truth rule): the gate only lets this run.
-                if ConnectionStateManager.shared.rfedRouteIsSlow() {
-                    // Over a slow route (DESIGN_PRINCIPLES §1, "LoRa connections")
-                    // there is no 5 s wait: RFed answers over LoRa in its own time.
-                    // The re-subscription is owed, and runs now if RFed is
-                    // reachable, else on the rfed.link's next ACTIVE edge. Until
-                    // 2026-11-13 this waited 5 s on every route, and an iPad on an
-                    // RNode re-subscribed no channel in the whole run.
-                    self.resubscribeOwed = true
-                    guard ConnectionStateManager.shared.rfedReachableNow() else {
-                        let n = self.channels.filter { $0.isSubscribed }.count
-                        print("[RfedChannel] RFed not reachable yet over a slow route: \(n) persisted channel(s) re-subscribed when the rfed.link comes up")
-                        return
-                    }
-                    guard self.resubscribeOwed else {
-                        let n = self.channels.filter { $0.isSubscribed }.count
-                        print("[RfedChannel] The rfed.link came up while this start checked RFed: its ACTIVE edge re-subscribes the \(n) persisted channel(s)")
-                        return
-                    }
-                    self.resubscribeOwed = false
-                } else {
-                    guard await ConnectionStateManager.shared.waitForRfedReachable(timeoutSecs: 5.0) else {
-                        // Said, never silent: until 2026-10-10 this returned without a word.
-                        let n = self.channels.filter { $0.isSubscribed }.count
-                        print("[RfedChannel] RFed not reachable within 5 s: \(n) persisted channel(s) not re-subscribed at this start")
-                        return
-                    }
-                }
-                guard !stopped() else {
-                    let n = self.channels.filter { $0.isSubscribed }.count
-                    print("[RfedChannel] The stack stopped while this start waited for RFed: \(n) persisted channel(s) not re-subscribed by it")
-                    self.startEnded()
-                    return
-                }
-                guard !self.didResubscribeOnActive else {
-                    print("[RfedChannel] The persisted channels' re-subscription ran already in this process: it does not run again at this start")
-                    return
-                }
-                self.didResubscribeOnActive = true
-                print("[RfedChannel] rfed.link reachable → re-subscribing persisted channels")
-                self.resubscribePersistedChannels()
-            }
-            if !went { self.startEnded() }
-        }
+        resubscribePersistedChannels()
     }
 
-    /// This start's stack was stopped under it, and it re-subscribed nothing.
-    /// The restarted stack's start runs the gate, its own pull first: now, when
-    /// that start has come already (it found the network flows started and ran
-    /// nothing), else at that start(). Each is an event, never a timer.
-    private func startEnded() {
-        if stopsAtLastStart == RfedDistroClient.shared.stackStops {
-            print("[RfedChannel] The restarted stack's start came during this one: its distro pull runs now, then its re-subscription")
-            scheduleResubscribeOnRfedChannelActive()
-        } else {
-            didStartNetworkFlows = false
-        }
-    }
-
-    /// Re-subscribe to all channels that were subscribed before the app was killed.
-    /// Called on start() so the rfed node delivers real-time blobs after a restart.
+    /// The channels subscribed before the app was stopped. The node keeps a
+    /// subscription (RFed-spec-next RFed.md §4.1): at each hello this device
+    /// sends only what the node has lost, or whose wake flag differs
+    /// (RfedHello). So a start opens the link to each channel's node, and its
+    /// hello does the rest.
     private func resubscribePersistedChannels() {
         let toResub = channels.filter { $0.isSubscribed }
         guard !toResub.isEmpty else {
@@ -1779,62 +1712,21 @@ final class RfedChannelClient: ObservableObject {
             print("[RfedChannel] No persisted channels to re-subscribe at this start")
             return
         }
-        print("[RfedChannel] Re-subscribing to \(toResub.count) persisted channel(s) after restart")
-        Task {
-            await RfedLink.shared.holding(nodeHexes: toResub.map(\.rfedNodeHash)) {
-                for channel in toResub {
-                    guard let channelHashData = Data(hexString: channel.id) else {
-                        print("[RfedChannel] Re-subscribe failed for \(channel.channelName): its stored channel hash is not hex")
-                        continue
-                    }
-                    do {
-                        let stampCost = try await subscribeOnServer(channelHashData: channelHashData,
-                                                                   rfedNodeIdentityHashHex: channel.rfedNodeHash)
-                        // Update in-memory stamp cost if the server returns a different value.
-                        if let idx = channels.firstIndex(where: { $0.id == channel.id }) {
-                            channels[idx] = Channel(id: channel.id, channelName: channel.channelName,
-                                                    rfedNodeHash: channel.rfedNodeHash,
-                                                    lastMessageTime: channel.lastMessageTime,
-                                                    isSubscribed: true, stampCost: stampCost)
-                        }
-                        print("[RfedChannel] Re-subscribed to \(channel.channelName) (stampCost=\(stampCost.map { "\($0)" } ?? "nil"))")
-                        // Re-register per-channel notify so wakeups resume after app restart,
-                        // but only if the user has push enabled for this channel.
-                        if UserPreferences.shared.isChannelPushEnabled(channel.id) {
-                            RfedNotifyRegistrar.shared.registerForChannel(
-                                channelHash: channelHashData,
-                                nodeHex: prefs.effectiveRfedNodeIdentityHash,
-                                identityHandle: identityHandle)
-                        }
-                    } catch {
-                        print("[RfedChannel] Re-subscribe failed for \(channel.channelName): \(error)")
-                    }
-                }
-            }
-            await MainActor.run {
-                self.reconfigureChannelStreams()
-            }
-        }
+        let nodes = Set(toResub.map { Self.normalizedHex($0.rfedNodeHash) })
+        print("[RfedChannel] \(toResub.count) persisted channel(s) on \(nodes.count) node(s): each hello brings them in step")
+        reconfigureChannelStreams()
     }
 
+    /// Hold the link to the node of each subscribed channel: its hello makes it
+    /// this device's link there, and the node pushes the posts on it (§3.2,
+    /// §3.4); nothing is sent per channel. Not opened just to be pushed to over
+    /// a slow route (RfedLink.holdsNoLink).
     private func reconfigureChannelStreams() {
         guard identityHandle != 0 else { return }
-
-        let subscribedChannels = channels.filter { $0.isSubscribed }
-        let nodes = Set(subscribedChannels.map { $0.rfedNodeHash.lowercased() })
-            .union(trackedChannelStreamNodes)
-
-        for nodeIdentityHashHex in nodes {
-            // The stream is bound on rfed.link: RfedLink runs this client's
-            // binder (sendChannelStreamConfigForNode) on every ACTIVE edge.
-            trackedChannelStreamNodes.insert(nodeIdentityHashHex)
-            // Not opened just to be pushed to over a slow route (RfedLink.holdsNoLink).
-            guard !RfedLink.shared.holdsNoLink(nodeHex: nodeIdentityHashHex),
-                  RfedLink.shared.ensure(nodeHex: nodeIdentityHashHex) != nil else { continue }
-            // Not up yet: the binder sends the filters on its ACTIVE edge.
-            if RfedLink.shared.status(nodeHex: nodeIdentityHashHex) == 3 {
-                sendChannelStreamConfigForNode(nodeIdentityHashHex: nodeIdentityHashHex)
-            }
+        let nodes = Set(channels.filter { $0.isSubscribed }.map { Self.normalizedHex($0.rfedNodeHash) })
+        for node in nodes where !RfedLink.shared.holdsNoLink(nodeHex: node) {
+            trackedChannelStreamNodes.insert(node)
+            RfedLink.shared.ensure(nodeHex: node)
         }
     }
 
@@ -1843,78 +1735,15 @@ final class RfedChannelClient: ObservableObject {
     private func installRfedLinkHandlers() {
         guard !didInstallRfedLinkHandlers else { return }
         didInstallRfedLinkHandlers = true
-        RfedLink.setPushHandler(path: RfedLink.pushDelivery) { [weak self] blob in
-            self?.onRfedBlob(blob) ?? false
+        RfedLink.setPushHandler(path: RfedLink.pushChannelDelivery) { [weak self] data in
+            self?.onRfedBlob(data) ?? false
         }
-        RfedLink.shared.setBinder(owner: "channel", forPushes: true) { [weak self] node in
-            guard let self, self.trackedChannelStreamNodes.contains(node) else { return }
-            self.sendChannelStreamConfigForNode(nodeIdentityHashHex: node)
+        RfedLink.shared.setOldNodeTaker { [weak self] node in
+            self?.moveChannels(offOldNode: node)
         }
-        // The posts that waited for a link go on each fresh one, and so does
-        // the start's re-subscription when it is owed.
+        // The posts that waited for a link go on each fresh one.
         RfedLink.shared.setBinder(owner: "channel-queue") { [weak self] _ in
             self?.releaseQueuedPosts()
-            self?.resubscribeOwedOnLinkActive()
-        }
-    }
-
-    /// The start's re-subscription that RFed was not reachable for over a slow
-    /// route (`resubscribeOwed`), run on the rfed.link ACTIVE edge that takes
-    /// it: through the start's distro-first gate (DESIGN_PRINCIPLES §5), so the
-    /// distro's queue is applied before any channel is subscribed again.
-    private func resubscribeOwedOnLinkActive() {
-        guard resubscribeOwed else { return }
-        resubscribeOwed = false
-        let stopsAtEdge = RfedDistroClient.shared.stackStops
-        Task { [weak self] in
-            guard let self else { return }
-            _ = await DistroFirst.thenResubscribe(
-                hasDistro: DistroManager.shared.has,
-                pull: { await RfedDistroClient.shared.pullForStart() },
-                stopped: { RfedDistroClient.shared.stackStops != stopsAtEdge },
-                say: { line, _ in print("[RfedChannel] \(line)") }
-            ) {
-                guard !self.didResubscribeOnActive else {
-                    print("[RfedChannel] The persisted channels' re-subscription ran already in this process: it does not run again at this start")
-                    return
-                }
-                self.didResubscribeOnActive = true
-                print("[RfedChannel] rfed.link came up → re-subscribing the persisted channels this start owed")
-                self.resubscribePersistedChannels()
-            }
-        }
-    }
-
-    private func sendChannelStreamConfigForNode(nodeIdentityHashHex: String) {
-        let filters = liveStreamFilterHashes(nodeIdentityHashHex: nodeIdentityHashHex)
-        sendChannelStreamConfig(nodeIdentityHashHex: nodeIdentityHashHex, filters: filters)
-    }
-
-    private func liveStreamFilterHashes(nodeIdentityHashHex: String) -> [Data] {
-        let normalizedNode = Self.normalizedHex(nodeIdentityHashHex)
-        return channels
-            .filter {
-                $0.isSubscribed &&
-                Self.normalizedHex($0.rfedNodeHash) == normalizedNode &&
-                openedChannelStreamHashes.contains(Self.normalizedHex($0.id))
-            }
-            .compactMap { Data(hexString: $0.id) }
-    }
-
-    private func sendChannelStreamConfig(nodeIdentityHashHex: String,
-                                         filters: [Data]) {
-        guard let payload = buildChannelStreamPayload(
-            filters: filters, nodeProtocolVersion: RfedLink.protocolVersion(nodeHex: nodeIdentityHashHex)) else {
-            print("[RfedChannel] channel.stream config build failed for node=\(nodeIdentityHashHex)")
-            return
-        }
-
-        Task {
-            let response = await RfedLink.shared.request(nodeHex: nodeIdentityHashHex,
-                                                         path: "/channel/stream/open", payload: payload)
-            if !Self.channelStreamResponseOk(response) {
-                print("[RfedChannel] channel.stream config rejected for node=\(nodeIdentityHashHex) filters=\(filters.count) resp=\(response?.hexString ?? "nil")")
-            }
         }
     }
 
@@ -2223,53 +2052,6 @@ final class RfedChannelClient: ObservableObject {
     /// this client handles the channel push `/channel/delivery`
     /// (RFed-spec/Link.md). Never to an older node, which refuses a signed
     /// payload of four elements; it pushes the deprecated `/delivery`.
-    nonisolated static func channelStreamBind(_ signed: Data, nodeProtocolVersion: UInt32) -> Data {
-        guard nodeProtocolVersion >= 2, signed.first == 0x93 else { return signed }
-        var out = Data([0x94])   // fixarray of 4
-        out.append(signed.dropFirst())
-        out.append(0x02)
-        return out
-    }
-
-    nonisolated static func msgpackArrayOfBins(_ elements: [Data]) -> Data {
-        var out = Data()
-        if elements.count <= 0x0f {
-            out.append(UInt8(0x90 | elements.count))
-        } else if elements.count <= 0xffff {
-            out.append(0xdc)
-            out.append(UInt8((elements.count >> 8) & 0xff))
-            out.append(UInt8(elements.count & 0xff))
-        } else {
-            fatalError("too many channel stream filters")
-        }
-        for element in elements {
-            out.append(msgpackBin(element))
-        }
-        return out
-    }
-
-    private func buildChannelStreamPayload(filters: [Data], nodeProtocolVersion: UInt32) -> Data? {
-        guard let pubkey = bridge.identityPublicKey(handle: identityHandle) else { return nil }
-        let value = Self.msgpackArrayOfBins(filters)
-        guard let sig = bridge.identitySign(handle: identityHandle, data: value) else { return nil }
-        return Self.channelStreamBind(Self.msgpackSigned(value: value, pubkey: pubkey, sig: sig),
-                                      nodeProtocolVersion: nodeProtocolVersion)
-    }
-
-    nonisolated private static func channelStreamResponseOk(_ response: Data?) -> Bool {
-        guard let response, response.count >= 2 else { return false }
-        return response[response.startIndex] == 0x92 &&
-            response[response.index(after: response.startIndex)] == 0xc3
-    }
-
-    /// Decode a paged PULL response from `/rfed/pull`.
-    ///
-    /// Wire format: msgpack 2-element fixarray
-    ///     `[ Array([ [bin(16), bin(*)], ... ]), Bool more_pending ]`
-    ///
-    /// Returns `nil` if the envelope is malformed.  Returns
-    /// `(pairs, morePending)` on success.  Hand-rolled to avoid pulling in
-    /// a full msgpack dependency for one decode.
     nonisolated static func decodePullResponse(_ data: Data) -> (pairs: [(Data, Data)], morePending: Bool)? {
         // Fixed-length read helpers.  `available(_:from:n:)` returns the slice
         // start..<start+n only if all `n` bytes lie within `data`; otherwise

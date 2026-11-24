@@ -11,9 +11,17 @@ import Security
 
 final class UserPreferences {
     static let shared = UserPreferences()
-    /// The RFed node used when none is set. Settings shows it in the field
-    /// rather than leaving the field blank over a hidden fallback.
-    static let defaultRfedNodeIdentityHash = "7e5ff856dc2aa0fbc9fc8831b62d2834"
+    /// The RFed node used when none is set, the one place the app takes it
+    /// from. Settings shows it in the field rather than leaving the field
+    /// blank over a hidden fallback. A node of RFed-spec-next's version 3
+    /// (James, 2026-11-24: "Yes, default to a new node beside today's"):
+    /// until that node runs beside today's on the NAS, the private test
+    /// network's node stands in.
+    static let defaultRfedNodeIdentityHash = "555b67301ca172f552768afb8c854654"
+
+    /// Today's default node, of the old version: the node a device that
+    /// moves from today's app told once to forget it (RfedNotifyRegistrar).
+    static let todaysDefaultRfedNodeIdentityHash = "7e5ff856dc2aa0fbc9fc8831b62d2834"
 
     private let defaults = UserDefaults.standard
 
@@ -185,6 +193,26 @@ final class UserPreferences {
     var meshWakeRelayHex: String? {
         get { defaults.string(forKey: Keys.meshWakeRelayHex) }
         set { defaults.set(newValue, forKey: Keys.meshWakeRelayHex) }
+    }
+
+    /// When the wake address was last announced through the radios (§6.5:
+    /// once a day at most), seconds since 1970.
+    var meshWakeAnnouncedAt: Double {
+        get { defaults.double(forKey: "rfed_wake_announced_at") }
+        set { defaults.set(newValue, forKey: "rfed_wake_announced_at") }
+    }
+
+    /// The push token's old-form removal was proved by the bridge (RFed §11.4):
+    /// the new form may go. Until then the removal goes at each start.
+    var rfedOldTokenRemoved: Bool {
+        get { defaults.bool(forKey: "rfed_old_token_removed") }
+        set { defaults.set(newValue, forKey: "rfed_old_token_removed") }
+    }
+
+    /// The old-version node was told once to forget this device (RFed §11.4).
+    var rfedOldNodeTold: Bool {
+        get { defaults.bool(forKey: "rfed_old_node_told") }
+        set { defaults.set(newValue, forKey: "rfed_old_node_told") }
     }
 
     /// When true, the stack runs an AutoInterface: it finds other Reticulum

@@ -513,6 +513,18 @@ final class ChatRepository: ObservableObject, MessageCallback, AnnounceCallback,
 
         // Register with the connection state manager (path requests, peer tracking).
         ConnectionStateManager.shared.register(lxmfClient: client)
+        // What follows each node's hello (RFed-spec-next RFed.md §3.2), and
+        // the restart onto the default node when the chosen one announces an
+        // old version (§11.1; James, 2026-11-24: "Use the default").
+        RfedHello.shared.attach(repository: self)
+        RfedLink.shared.setHomeNodeChanged { [weak self] in
+            guard let self, self.serviceRunning else { return }
+            self.stopService()
+            Task { self.startService() }
+        }
+        // The alias, before any link to a node says its hello: the relays the
+        // hello is compared with are under it (§6.1).
+        RfedNotifyRegistrar.shared.loadAlias()
         configurePropagationStream()
 
         serviceRunning = true
@@ -657,13 +669,14 @@ final class ChatRepository: ObservableObject, MessageCallback, AnnounceCallback,
         ConnectionStateManager.shared.deregister()
         // The next stack sets rfed.link up again (its push handlers, with that stack's identity).
         RfedLink.shared.reset()
+        // The wake address goes with the stack; the next start loads the alias and hosts it again.
+        RfedNotifyRegistrar.shared.stackStopped()
         NetworkMonitor.shared.onConnect = nil
 
         ffiQueue.async {
             // Bluetooth first: its RTNode interfaces leave Transport before
             // the stack shuts down (a no-op if it never started).
             RTNodeBluetoothCoordinator.shared.stop()
-            RetichatBridge.shared.meshWakeStop()
             _ = client?.unpublish()
             client?.shutdown()
         }
@@ -674,27 +687,12 @@ final class ChatRepository: ObservableObject, MessageCallback, AnnounceCallback,
     /// relay's (MeshWake.swift). With none, unregister the relay registered
     /// before, if any.
     private func setUpMeshWake(client: LxmfClient) {
-        let identityHandle = client.identityHandle
         let prefs = UserPreferences.shared
-        guard MeshWake.wanted(savedRNode: hasEnabledRNode, rtnodeSwitchOn: prefs.rtnodeBluetoothEnabled) else {
-            if let relayHex = prefs.meshWakeRelayHex {
-                print("[MeshWake] no Bluetooth radio: unregistering own relay \(relayHex.prefix(8))")
-                RfedNotifyRegistrar.shared.unregisterMeshRelay(relayHex: relayHex, identityHandle: identityHandle)
-            }
-            return
-        }
-        ffiQueue.async {
-            guard let hash = RetichatBridge.shared.meshWakeStart(identityHandle: identityHandle) else {
-                print("[MeshWake] own relay did not start: \(RetichatBridge.shared.lastError() ?? "unknown error")")
-                return
-            }
-            Task { @MainActor in
-                let relayHex = hash.hexString
-                UserPreferences.shared.meshWakeRelayHex = relayHex
-                RfedNotifyRegistrar.shared.registerMeshRelay(relayHex: relayHex, identityHandle: identityHandle)
-                print("[MeshWake] own relay \(relayHex.prefix(8)) hosted; its registration is owed to RFed")
-            }
-        }
+        // §6.5: with a mesh radio set up, this device hosts its wake address
+        // and registers a relay with no bridge; without one it hosts none,
+        // and the home node's hello removes the relay it still lists.
+        guard MeshWake.wanted(savedRNode: hasEnabledRNode, rtnodeSwitchOn: prefs.rtnodeBluetoothEnabled) else { return }
+        RfedNotifyRegistrar.shared.hostWake()
     }
 
     /// The Prns endpoint host byte this device sends in its Bluetooth Hello:
@@ -745,10 +743,14 @@ final class ChatRepository: ObservableObject, MessageCallback, AnnounceCallback,
     /// 2. Registers the relay hash with rfed via `rfed.notify` AppLinks DATA.
     private func registerRfedNotify() {
         guard !ownHash.isEmpty, let client = lxmfClient else { return }
-        // 1. Register APNs token with the apns_bridge (AppLinks DATA → apns.register)
+        // 1. The old-version node this device used, told once to forget it
+        //    (RFed-spec-next RFed.md §11.4), before the switch to the default
+        //    can clear the node chosen in Settings.
+        RfedNotifyRegistrar.shared.tellOldNodeOnce(identityHandle: client.identityHandle)
+        // 2. The push token at the bridge, in the new form once its old-form
+        //    removal is proved (§6.4, §11.4). The relays at the node follow
+        //    the home node's hello (RfedHello).
         ApnsTokenRegistrar.shared.registerIfNeeded(subscriberHash: ownHash)
-        // 2. Register relay hash with rfed (AppLinks DATA → rfed.notify)
-        RfedNotifyRegistrar.shared.registerIfNeeded(identityHandle: client.identityHandle)
     }
 
     // MARK: - Own identity
@@ -892,9 +894,9 @@ final class ChatRepository: ObservableObject, MessageCallback, AnnounceCallback,
         // through startup) fails at once (lxm_router.rs). On ffiQueue, so it
         // lands ahead of every send submitted after startup.
         if let client = lxmfClient, let nodeHash = propManager.currentNode() {
-            // First what the RFed node announced, remembered from before: with
-            // a node of protocol version 2 the router then opens no link to its
-            // lxmf.propagation when it is given the node (RfedPropagationCarrier).
+            // First the carrier, when LXMF's terms at the node are known: the
+            // router then opens no link to its lxmf.propagation when it is
+            // given the node (RfedPropagationCarrier).
             RfedPropagationCarrier.shared.sync(nodeHex: prefs.effectiveRfedNodeIdentityHash, client: client)
             ffiQueue.async {
                 _ = client.setPropagationNode(nodeHash: nodeHash)
@@ -909,10 +911,11 @@ final class ChatRepository: ObservableObject, MessageCallback, AnnounceCallback,
                 self?.pollPropagationNode()
             }
         }
-        // No first poll here: it runs once the RFed node's link is up and
-        // bound (sendPropagationStreamOpen). Until 2026-10-23 it ran a second
-        // after this, which on a Bluetooth relaunch is before the RTNode link
-        // is up, so it reached nothing and the next sync was 5 min away.
+        // No first poll here: the home node's hello says whether LXMF holds
+        // anything for this device, and RfedHello fetches it then. Until
+        // 2026-10-23 it ran a second after this, which on a Bluetooth
+        // relaunch is before the RTNode link is up, so it reached nothing and
+        // the next sync was 5 min away.
     }
 
     /// Write the full propagation node list to the App Group so the NSE can
@@ -936,10 +939,11 @@ final class ChatRepository: ObservableObject, MessageCallback, AnnounceCallback,
         }
     }
 
-    /// Bind this device's LXMF pushes on the RFed node's rfed.link
-    /// (`/propagation/stream/open`, RFed-spec Link.md): sent now when the
-    /// link is up, else by the binder on its ACTIVE edge, and again on every
-    /// fresh link.
+    /// Hold the home node's rfed.link and take its `/lxmf/delivery` pushes:
+    /// the link's hello makes it this device's link at the node, and LXMF
+    /// messages for this device or its Distro are pushed on it from then on
+    /// (RFed-spec-next RFed.md §3.2, §3.4); what waited before is fetched as
+    /// the hello's answer lists it (RfedHello). Nothing is opened per stream.
     private func configurePropagationStream() {
         guard lxmfClient != nil else { return }
         let identityHex = prefs.effectiveRfedNodeIdentityHash.lowercased()
@@ -954,24 +958,17 @@ final class ChatRepository: ObservableObject, MessageCallback, AnnounceCallback,
         installPropagationLinkHandlers()
 
         // Not opened just to be pushed to over a slow route (RfedLink.holdsNoLink).
-        guard !RfedLink.shared.holdsNoLink(nodeHex: identityHex),
-              RfedLink.shared.ensure(nodeHex: identityHex) != nil else { return }
-        if RfedLink.shared.status(nodeHex: identityHex) == 3 {
-            sendPropagationStreamOpen()
-        }
+        guard !RfedLink.shared.holdsNoLink(nodeHex: identityHex) else { return }
+        RfedLink.shared.ensure(nodeHex: identityHex)
     }
 
-    /// Take `/lxmf/delivery` pushes and bind each fresh rfed.link for them.
-    /// Once per process: the repository outlives the stack.
+    /// Take `/lxmf/delivery` pushes. Once per process: the repository
+    /// outlives the stack.
     private func installPropagationLinkHandlers() {
         guard !didInstallPropagationLinkHandlers else { return }
         didInstallPropagationLinkHandlers = true
         RfedLink.setPushHandler(path: RfedLink.pushLxmf) { [weak self] data in
             self?.onLxmfPush(data) ?? false
-        }
-        RfedLink.shared.setBinder(owner: "propagation", forPushes: true) { [weak self] node in
-            guard let self, node == self.propagationStreamNode else { return }
-            self.sendPropagationStreamOpen()
         }
     }
 
@@ -979,8 +976,8 @@ final class ChatRepository: ObservableObject, MessageCallback, AnnounceCallback,
     /// waits for the answer: true only when this device now holds the
     /// message (RFed-spec Link.md "The response is the delivery proof").
     nonisolated private func onLxmfPush(_ data: Data) -> Bool {
-        // Distro fan-out (RFed distro_fanout tier 2): the bare LXMF blob,
-        // whose first 16 bytes are the distro's lxmf.delivery address.
+        // A message for the Distro (RFed-spec-next RFed.md §3.4, §5.3): the
+        // LXMF message, whose first 16 bytes are the Distro Address.
         // ingestPropagated would refuse it (we hold no inbound destination
         // for it), so it goes to the distro client.
         if data.count > 16, let distroHash = DistroManager.shared.deliveryHash,
@@ -995,54 +992,6 @@ final class ChatRepository: ObservableObject, MessageCallback, AnnounceCallback,
             print("[Retichat] /lxmf/delivery push refused len=\(data.count)")
         }
         return accepted
-    }
-
-    private func sendPropagationStreamOpen() {
-        guard let client = lxmfClient,
-              let node = propagationStreamNode,
-              let pubkey = bridge.identityPublicKey(handle: client.identityHandle),
-              let sig = bridge.identitySign(handle: client.identityHandle, data: ownHash)
-        else { return }
-
-        let payload = RfedChannelClient.msgpackSigned(value: ownHash, pubkey: pubkey, sig: sig)
-        Task { [weak self] in
-            let response = await RfedLink.shared.request(nodeHex: node, path: "/propagation/stream/open",
-                                                         payload: payload)
-            // The sync, once per fresh link and after its binding, whatever
-            // rfed answered: what rfed stores from now on is pushed down this
-            // link, and the sync fetches what it took before, a message
-            // pushed down the previous link included. That push went
-            // unanswered if this device died with it up, and the wake that
-            // follows can be lost while an RTNode has no route back yet
-            // (staging 2026-10-23: the message waited 3.5 min). Forced: a
-            // poll a minute ago does not cover what came in since. No answer
-            // at all means the link is gone, and the next one syncs.
-            if response != nil {
-                self?.pollPropagationNode(force: true)
-            }
-            guard Self.streamOpenResponseOk(response) else {
-                print("[Retichat] propagation.stream open rejected resp=\(response?.hexString ?? "nil")")
-                return
-            }
-            // What rfed pushed down this device's previous link while it was
-            // dead went unproven and waits in its queue for /distro/pull, and
-            // without a wake nothing fetches it. Pull once per fresh link, as
-            // the web does after its binding (Retichat-js
-            // _bindRfedLinkForDistroPush, then /distro/pull) and Android does
-            // (PropagationStream.sendOpen): an event, not a timer. Found on
-            // staging 2026-10-06, where a sibling's channel leave pushed in
-            // the seconds before Android's re-open never arrived.
-            if RfedDistroClient.shared.distro != nil {
-                let pulled = await RfedDistroClient.shared.pull()
-                print("[Retichat] propagation.stream open: pulled \(pulled) blob(s) after the open")
-            }
-        }
-    }
-
-    private static func streamOpenResponseOk(_ response: Data?) -> Bool {
-        guard let response, response.count >= 2 else { return false }
-        return response[response.startIndex] == 0x92 &&
-            response[response.index(after: response.startIndex)] == 0xc3
     }
 
     /// Flush in-memory path table and ratchets to disk so they survive app suspension.
