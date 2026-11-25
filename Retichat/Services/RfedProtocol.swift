@@ -242,10 +242,22 @@ enum RfedProtocol {
 
     /// `heard(json)` on each node's `rfed.link` announce, a path response
     /// included: `{"node", "link", "name", "version", "backup", "usable",
-    /// "hops"}`, `hops` null when no path is held. The backup node is chosen
-    /// from these (§7.3). On a thread of the stack's. One for the process.
+    /// "hops"}`, `hops` null when no path is held: home's, and the path
+    /// response of the node home named as the backup (`backupNamed`). On a
+    /// thread of the stack's. One for the process.
     nonisolated static func onNodeHeard(_ heard: @escaping @Sendable (String) -> Void) {
         _ = retichat_rfed_on_node_heard(jsonTrampoline, keep("node heard", heard))
+    }
+
+    /// The node at `linkHex` that home named as the backup (`/backup`), as
+    /// `onNodeHeard` gives a node, when Reticulum holds its announce; else
+    /// nil, once its path is asked for: the path response then comes to
+    /// `onNodeHeard` (app-links rfed_app::backup_named).
+    nonisolated static func backupNamed(linkHex: String) -> [String: Any]? {
+        guard let link = bytes(hex: linkHex.lowercased()), link.count == 16 else { return nil }
+        return link.withUnsafeBytes { buf in
+            json(retichat_rfed_backup_named(buf.baseAddress?.assumingMemoryBound(to: UInt8.self), UInt32(link.count)))
+        }
     }
 
     // MARK: - §4.2 Stamps

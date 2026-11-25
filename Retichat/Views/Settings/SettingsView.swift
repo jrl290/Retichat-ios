@@ -369,8 +369,8 @@ struct SettingsView: View {
 
     /// The backup node (RFed-spec-next RFed.md §7.3): a second RFed node that
     /// keeps the same registrations and serves this device while its RFed
-    /// node cannot be reached. On by default; the node is chosen by the app
-    /// unless one is entered.
+    /// node cannot be reached. On by default; with "Automatic Backup Node" on
+    /// (the default) the RFed node names it, otherwise the user enters one.
     @ViewBuilder
     private var backupNodeSettings: some View {
         Toggle(isOn: $vm.rfedBackupOn) {
@@ -385,11 +385,35 @@ struct SettingsView: View {
         .tint(.retichatPrimary)
 
         if vm.rfedBackupOn {
+            Toggle(isOn: $vm.rfedBackupAutomatic) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Automatic Backup Node")
+                        .foregroundColor(.retichatOnSurface)
+                    Text("Your RFed node names one for you")
+                        .font(.caption)
+                        .foregroundColor(.retichatOnSurfaceVariant)
+                }
+            }
+            .tint(.retichatPrimary)
+        }
+
+        if vm.rfedBackupOn && vm.rfedBackupAutomatic {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Backup RFed Node")
                     .font(.caption)
                     .foregroundColor(.retichatOnSurfaceVariant)
-                TextField(vm.backupPlaceholder, text: $vm.rfedBackupNodeIdentityHash)
+                Text(vm.backupNamedLine)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundColor(.retichatOnSurfaceVariant)
+            }
+        }
+
+        if vm.rfedBackupOn && !vm.rfedBackupAutomatic {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Backup RFed Node")
+                    .font(.caption)
+                    .foregroundColor(.retichatOnSurfaceVariant)
+                TextField("Node identity hash", text: $vm.rfedBackupNodeIdentityHash)
                     .font(.system(.caption, design: .monospaced))
                     .foregroundColor(.retichatOnSurface)
                     .autocorrectionDisabled()
@@ -401,7 +425,7 @@ struct SettingsView: View {
                         .font(.caption2)
                         .foregroundColor(.red)
                 }
-                Text("Leave it empty and Retichat chooses the nearest node that takes backups.")
+                Text("Leave it empty for no backup node.")
                     .font(.caption2)
                     .foregroundColor(.retichatOnSurfaceVariant)
             }

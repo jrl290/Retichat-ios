@@ -58,10 +58,18 @@ enum RfedHelloSaid: Equatable {
 protocol RfedBackupOps: AnyObject {
     /// Seconds since 1970.
     var now: Double { get }
-    /// The home node, the backup switch and the user's backup choice (Settings).
+    /// The home node, the backup switch, "Automatic Backup Node" and the
+    /// user's backup choice (Settings).
     var home: String { get }
     var backupOn: Bool { get }
+    var automatic: Bool { get }
     var chosen: String { get }
+    /// `/backup` at `node` (home), read: `["ok": true, "link": hex or
+    /// NSNull]`, or `["ok": false, "reason": ...]`.
+    func askBackup(node: String) async -> [String: Any]
+    /// The node at `link` home named, as `nodeHeard` takes a node's announce,
+    /// when Reticulum holds it; else nil, once its path is asked for.
+    func backupNamed(link: String) -> [String: Any]?
     /// This device's own registrations, as the backup node is to hold them.
     func ownLists() -> RfedBackupLists
     /// Say at `node` the hello `RfedBackupCore.helloAt` gives: again on the
@@ -87,8 +95,8 @@ protocol RfedBackupOps: AnyObject {
     func serve(_ serving: Bool)
     /// The backup node or the node in use changed: what follows them does.
     func nodesChanged()
-    /// The user's backup choice answered `no_backup`: Settings' field goes
-    /// back to automatic, and the user is told.
+    /// The user's backup choice answered `no_backup`: Settings' field is
+    /// emptied, and the user is told.
     func dropChoice(_ node: String)
     func log(_ line: String)
 }
@@ -103,10 +111,14 @@ final class RfedBackupCore {
     private(set) var kept: RfedBackupKept
     private unowned let ops: RfedBackupOps
 
-    /// The nodes heard in this run that announce version 3 and `backup`,
-    /// home's excepted, in the order first heard, with their hops (nil: no
-    /// path held).
-    private(set) var heard: [(node: String, hops: Int?)] = []
+    /// The link address (hex) home named as the backup, while its announce
+    /// is awaited (`take`); nil otherwise.
+    private(set) var named: String?
+    /// A `/backup` request at home under way: one at a time.
+    private(set) var askingHome = false
+    /// The nodes that answered `no_backup` in this run: not taken again in
+    /// it, whoever names them.
+    private(set) var refusedBackup = Set<String>()
     /// The backup serves this device in this run, as the node in use: home
     /// was found down at a start or a wake, or a wake named the backup
     /// (§7.3). Not kept across restarts: each start links home first, and
@@ -151,10 +163,12 @@ final class RfedBackupCore {
 
     private var home: String { Self.normal(ops.home) }
 
-    /// The backup node: the user's choice, else the automatic one; never
-    /// home; "" while backup is off or none is known.
+    /// The backup node: with "Automatic Backup Node" on, the node home named;
+    /// with it off, the user's choice; never home; "" while backup is off or
+    /// none is known.
     var backup: String {
-        UserPreferences.backupNode(on: ops.backupOn, chosen: ops.chosen, automatic: kept.automatic, home: ops.home)
+        UserPreferences.backupNode(on: ops.backupOn, automatic: ops.automatic, chosen: ops.chosen,
+                                   named: kept.automatic, home: ops.home)
     }
 
     /// The node this device is served by: the backup while it serves.
@@ -205,7 +219,7 @@ final class RfedBackupCore {
     /// and the `/forget` still owed at each node given up goes now.
     func started() {
         stopped()
-        heard = []
+        refusedBackup = []
         for node in kept.givenUp.keys.sorted() {
             if isGivenUp(node) { say(node, .giveUp) } else { kept.givenUp[node] = nil }
         }
@@ -215,6 +229,7 @@ final class RfedBackupCore {
     /// The stack stopped: no outcome comes for what was said on it.
     func stopped() {
         serving = false
+        named = nil
         homeAnswered = false
         judgingHome = false
         asked = [:]
@@ -331,10 +346,12 @@ final class RfedBackupCore {
         keep()
         guard ok else { return }
         homeAnswered = true
-        guard serving else { return }
-        serving = false
-        ops.log("back: home answered; home is the node in use again, and after its run the backup's hello is silent")
-        ops.nodesChanged()
+        if serving {
+            serving = false
+            ops.log("back: home answered; home is the node in use again, and after its run the backup's hello is silent")
+            ops.nodesChanged()
+        }
+        askHomeIfWanted()
     }
 
     /// `node`'s link went down: nothing said on it is in flight any more,
@@ -536,41 +553,77 @@ final class RfedBackupCore {
         return true
     }
 
-    /// A node's rfed.link announce heard: home's, while the backup serves,
-    /// links home again (§7.3); one of version 3 that says `backup` may be
-    /// the automatic choice. True when it was home's and the app is to link
-    /// home again.
+    /// A node's rfed.link announce heard, a path response included: home's,
+    /// while the backup serves, links home again (§7.3); that of the node
+    /// home named is taken (`take`). True when it was home's and the app is
+    /// to link home again.
     @discardableResult
-    func nodeHeard(node: String, usable: Bool, offersBackup: Bool, hops: Int?) -> Bool {
+    func nodeHeard(node: String, link: String, usable: Bool, offersBackup: Bool, hops: Int?) -> Bool {
         let node = Self.normal(node)
-        if node == home { return serving }
-        guard usable, offersBackup else {
-            heard.removeAll { $0.node == node }
-            return false
+        if let named, named == Self.normal(link) {
+            take(node: node, usable: usable, offersBackup: offersBackup, hops: hops)
         }
-        if let at = heard.firstIndex(where: { $0.node == node }) {
-            if let hops { heard[at].hops = hops }
-        } else {
-            heard.append((node, hops))
-        }
-        chooseIfWanted()
-        return false
+        return node == home && serving
     }
 
-    /// The automatic choice, when a backup is wanted and none is known: among
-    /// the nodes heard in this run, the fewest hops, then the first heard
-    /// (§7.3). Kept until the user changes it or it answers `no_backup`.
-    func chooseIfWanted() {
-        guard ops.backupOn, backup.isEmpty else { return }
-        let candidates = heard.enumerated().filter { $0.element.node != home }
-        guard let pick = candidates.min(by: { a, b in
-            let (ha, hb) = (a.element.hops ?? Int.max, b.element.hops ?? Int.max)
-            return ha != hb ? ha < hb : a.offset < b.offset
-        })?.element.node else { return }
-        kept.automatic = pick
+    /// James, 2026-11-25: "Have the phone query the RFed node for a backup
+    /// node. It gets set on the phone automatically. User gets a setting that
+    /// enables automatic backup node". A phone drops the announces it did not
+    /// ask for, so it cannot pick the nearest node that offers backup itself.
+    /// With backup and "Automatic Backup Node" on and no node named, home is
+    /// asked (`/backup`) after each hello it accepts, after Settings change,
+    /// and after the backup answered `no_backup`; not while the backup
+    /// serves. One request at a time; one that fails waits for the next
+    /// hello. The node named is taken once Reticulum holds its announce, at
+    /// once or with the path response asked for.
+    func askHomeIfWanted() {
+        guard ops.backupOn, ops.automatic, kept.automatic.isEmpty, !serving, !askingHome else { return }
+        askingHome = true
+        let asked = home
+        Task {
+            let answer = await ops.askBackup(node: asked)
+            askingHome = false
+            guard asked == home else { return }
+            guard answer["ok"] as? Bool == true else {
+                ops.log("home \(asked.prefix(8)) named no backup node (\(answer["reason"] as? String ?? "unreadable")); asked again at its next hello")
+                return
+            }
+            guard let link = (answer["link"] as? String).map(Self.normal), link.count == 32 else {
+                ops.log("home \(asked.prefix(8)) knows no node to name as the backup; asked again at its next hello")
+                return
+            }
+            named = link
+            if let held = ops.backupNamed(link: link) {
+                take(node: held["node"] as? String ?? "", usable: held["usable"] as? Bool ?? false,
+                     offersBackup: held["backup"] as? Bool ?? false, hops: held["hops"] as? Int)
+            } else {
+                ops.log("home \(asked.prefix(8)) named the backup node at \(link.prefix(8)): its announce is asked for")
+            }
+        }
+    }
+
+    /// The node home named, as its announce says: taken as the backup when it
+    /// is of this standard, takes backups, is not home and did not answer
+    /// `no_backup` in this run; then brought in step. Kept until home, or the
+    /// backup settings, change, or it answers `no_backup`.
+    private func take(node: String, usable: Bool, offersBackup: Bool, hops: Int?) {
+        named = nil
+        let node = Self.normal(node)
+        let refusal: String? = node.count != 32 ? "no identity is known for it"
+            : !usable ? "it is not of this standard"
+            : !offersBackup ? "its announce says it takes no backups"
+            : node == home ? "it is home"
+            : refusedBackup.contains(node) ? "it answered no_backup in this run"
+            : nil
+        if let refusal {
+            ops.log("the node home named, \(node.prefix(8)), is not taken: \(refusal)")
+            return
+        }
+        guard ops.backupOn, ops.automatic, kept.automatic.isEmpty else { return }
+        kept.automatic = node
         kept.brought = nil
         kept.broughtTo = ""
-        ops.log("the backup node chosen: \(pick.prefix(8)), of \(heard.count) heard (fewest hops, then first heard)")
+        ops.log("the backup node home named: \(node.prefix(8)), \(hops.map { "\($0) hop(s)" } ?? "no path held")")
         keep()
         ops.nodesChanged()
         registrationsChanged()
@@ -582,9 +635,9 @@ final class RfedBackupCore {
     /// given up, with `/forget` in place of the hello, and the choice dropped.
     private func noBackup(_ node: String) {
         ops.log("the backup \(node.prefix(8)) answered no_backup: given up")
-        if node == Self.normal(ops.chosen) { ops.dropChoice(node) }
+        if !ops.automatic, node == Self.normal(ops.chosen) { ops.dropChoice(node) }
         if node == kept.automatic { kept.automatic = "" }
-        heard.removeAll { $0.node == node }
+        refusedBackup.insert(node)
         kept.activated = false
         kept.activationAnswered = false
         kept.backOwed = false
@@ -595,7 +648,7 @@ final class RfedBackupCore {
         keep()
         forgetWithoutHello(node)
         ops.nodesChanged()
-        chooseIfWanted()
+        askHomeIfWanted()
     }
 
     private func forgetWithoutHello(_ node: String) {
@@ -613,10 +666,14 @@ final class RfedBackupCore {
     /// Settings were applied; before them home was `oldHome` and the backup
     /// `oldBackup`. A node given up (another home or backup, backup off) gets
     /// its hello, active or silent as it was there, the pull, then `/forget`
-    /// (§7.3); one that is home or the backup again is not given up. With
+    /// (§7.3); one that is home or the backup again is not given up. The
+    /// node home named is dropped when backup or "Automatic Backup Node" is
+    /// off, or it is home now: switched on again, home is asked again. With
     /// `stackRunning` false (the stack restarts) the next start does it.
     func settingsApplied(oldHome: String, oldBackup: String, stackRunning: Bool) {
         let (oldHome, oldBackup) = (Self.normal(oldHome), Self.normal(oldBackup))
+        named = nil
+        if !ops.backupOn || !ops.automatic || kept.automatic == home { kept.automatic = "" }
         let newBackup = backup
         var givingUp: [String] = []
         if oldBackup != newBackup {
@@ -640,14 +697,13 @@ final class RfedBackupCore {
             kept.brought = nil
             kept.broughtTo = ""
         }
-        if kept.automatic == home { kept.automatic = "" }
         kept.givenUp[home] = nil
         if !newBackup.isEmpty { kept.givenUp[newBackup] = nil }
         keep()
         ops.nodesChanged()
         guard stackRunning else { return }
         for node in givingUp { say(node, .giveUp) }
-        chooseIfWanted()
+        askHomeIfWanted()
         registrationsChanged()
     }
 
@@ -659,7 +715,7 @@ final class RfedBackupCore {
 /// What Settings shows of the backup (plain words, as the other settings).
 enum RfedBackupSettings {
     /// What is wrong with an entry in the Backup RFed Node field; nil when
-    /// it is empty (automatic) or a node of 32 hex other than home.
+    /// it is empty (no backup node) or a node of 32 hex other than home.
     static func problem(entry: String, home: String) -> String? {
         let entry = entry.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !entry.isEmpty else { return nil }
@@ -670,9 +726,10 @@ enum RfedBackupSettings {
         return entry == home ? "The backup node cannot be your RFed node" : nil
     }
 
-    /// The empty field's placeholder: automatic, with the node chosen.
-    static func placeholder(automatic: String) -> String {
-        automatic.isEmpty ? "Automatic: none found yet" : "Automatic: \(automatic)"
+    /// With "Automatic Backup Node" on: the node the RFed node named, or that
+    /// none is named yet.
+    static func namedLine(named: String) -> String {
+        named.isEmpty ? "Not named yet: your RFed node is asked when Retichat next reaches it" : named
     }
 
     /// The line that says which node is in use while the backup is activated.
@@ -818,9 +875,9 @@ final class RfedBackup: RfedBackupOps {
         core.settingsApplied(oldHome: oldHome, oldBackup: oldBackup, stackRunning: stackRunning)
     }
 
-    /// The backup node, the node in use and the placeholder of Settings' field.
+    /// The backup node, and the node home named (Settings).
     var backupNode: String { core.backup }
-    var automaticChoice: String { core.kept.automatic }
+    var namedByHome: String { core.kept.automatic }
 
     private func listen() {
         guard !listening else { return }
@@ -833,7 +890,8 @@ final class RfedBackup: RfedBackupOps {
     private func nodeHeard(_ json: String) {
         guard let said = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any],
               let node = said["node"] as? String else { return }
-        let homeAgain = core.nodeHeard(node: node, usable: said["usable"] as? Bool ?? false,
+        let homeAgain = core.nodeHeard(node: node, link: said["link"] as? String ?? "",
+                                       usable: said["usable"] as? Bool ?? false,
                                        offersBackup: said["backup"] as? Bool ?? false, hops: said["hops"] as? Int)
         if homeAgain { linkHomeAgain() }
     }
@@ -841,8 +899,8 @@ final class RfedBackup: RfedBackupOps {
     /// Home's rfed.link announce, and the backup's, pass the app's drop of
     /// announces (UserPreferences.dropAnnounces; Transport's watchlist):
     /// home's is the event on which the app links home again while the
-    /// backup serves (§7.3). Other nodes' pass only as path responses,
-    /// so the automatic choice hears only those while the drop is on.
+    /// backup serves (§7.3). Other nodes' pass only as path responses: the
+    /// node home names is heard so (RfedBackupCore.askHomeIfWanted).
     private func watchAnnounces() {
         for node in [home, core.backup] where !node.isEmpty {
             if let link = RfedLink.destHash(nodeHex: node) { RetichatBridge.shared.watchAnnounce(destHash: link) }
@@ -869,7 +927,15 @@ final class RfedBackup: RfedBackupOps {
     var now: Double { Date().timeIntervalSince1970 }
     var home: String { RfedLink.normal(UserPreferences.shared.effectiveRfedNodeIdentityHash) }
     var backupOn: Bool { UserPreferences.shared.rfedBackupOn }
+    var automatic: Bool { UserPreferences.shared.rfedBackupAutomatic }
     var chosen: String { UserPreferences.shared.rfedBackupNodeIdentityHash }
+
+    func askBackup(node: String) async -> [String: Any] {
+        guard let data = RfedProtocol.request(["path": "/backup"]) else { return ["ok": false, "reason": "unreadable"] }
+        return RfedProtocol.read("/backup", await RfedLink.shared.request(nodeHex: node, path: "/backup", payload: data))
+    }
+
+    func backupNamed(link: String) -> [String: Any]? { RfedProtocol.backupNamed(linkHex: link) }
 
     func ownLists() -> RfedBackupLists { RfedHello.shared.ownLists(backup: core.backup) }
 
@@ -922,7 +988,7 @@ final class RfedBackup: RfedBackupOps {
 
     func dropChoice(_ node: String) {
         UserPreferences.shared.rfedBackupNodeIdentityHash = ""
-        RfedDistroClient.shared.post(notice: "Your backup RFed node does not take backups, so Retichat chooses one itself")
+        RfedDistroClient.shared.post(notice: "Your backup RFed node does not take backups: choose another, or switch on Automatic Backup Node")
     }
 
     func log(_ line: String) { print("[RfedBackup] \(line)") }

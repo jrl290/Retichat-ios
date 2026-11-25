@@ -74,6 +74,7 @@ final class UserPreferences {
         static let rfedNodeIdentityHash = "rfed_node_identity_hash"
         static let rfedLxmfPropOverride = "rfed_lxmf_prop_override"
         static let rfedBackupOn = "rfed_backup_on"
+        static let rfedBackupAutomatic = "rfed_backup_automatic"
         static let rfedBackupNodeIdentityHash = "rfed_backup_node_identity_hash"
         static let rfedBackupKept = "rfed_backup_kept"
         static let filterStrangers = "filter_strangers"
@@ -335,8 +336,21 @@ final class UserPreferences {
         defaults.object(forKey: Keys.rfedBackupOn) != nil ? defaults.bool(forKey: Keys.rfedBackupOn) : true
     }
 
-    /// Settings' "Backup RFed Node": the backup node the user chose, 32 hex;
-    /// "" leaves the choice to the app (`RfedBackupKept.automatic`).
+    /// Settings' "Automatic Backup Node", on by default: the backup is the
+    /// node the RFed node names when asked (`/backup`; James, 2026-11-25),
+    /// kept as `RfedBackupKept.automatic`. Off: the user's choice.
+    var rfedBackupAutomatic: Bool {
+        get { Self.rfedBackupAutomatic(defaults) }
+        set { defaults.set(newValue, forKey: Keys.rfedBackupAutomatic) }
+    }
+
+    /// The saved switch; true when it was never set.
+    static func rfedBackupAutomatic(_ defaults: UserDefaults) -> Bool {
+        defaults.object(forKey: Keys.rfedBackupAutomatic) != nil ? defaults.bool(forKey: Keys.rfedBackupAutomatic) : true
+    }
+
+    /// Settings' "Backup RFed Node": the backup node the user chose, 32 hex,
+    /// used with "Automatic Backup Node" off; "" none.
     var rfedBackupNodeIdentityHash: String {
         get { defaults.string(forKey: Keys.rfedBackupNodeIdentityHash) ?? "" }
         set { defaults.set(Self.normalizedHex(newValue), forKey: Keys.rfedBackupNodeIdentityHash) }
@@ -352,12 +366,12 @@ final class UserPreferences {
         set { defaults.set(try? JSONEncoder().encode(newValue), forKey: Keys.rfedBackupKept) }
     }
 
-    /// The backup node in use as backup: the user's choice, else the
-    /// automatic one; never the home node; "" while backup is off or none is
-    /// known (§7.3).
+    /// The backup node in use as backup: the node home named, or the user's
+    /// choice; never the home node; "" while backup is off or none is known
+    /// (§7.3).
     var effectiveRfedBackupNodeIdentityHash: String {
-        Self.backupNode(on: rfedBackupOn, chosen: rfedBackupNodeIdentityHash,
-                        automatic: rfedBackupKept.automatic, home: effectiveRfedNodeIdentityHash)
+        Self.backupNode(on: rfedBackupOn, automatic: rfedBackupAutomatic, chosen: rfedBackupNodeIdentityHash,
+                        named: rfedBackupKept.automatic, home: effectiveRfedNodeIdentityHash)
     }
 
     /// The backup node serves this device in this run (RfedBackup): its home
@@ -374,17 +388,14 @@ final class UserPreferences {
     }
 
     /// The backup node (`effectiveRfedBackupNodeIdentityHash`), from what it
-    /// is made of: the user's choice when it is one, else the automatic one,
-    /// never `home`, none while `on` is false.
-    nonisolated static func backupNode(on: Bool, chosen: String, automatic: String, home: String) -> String {
+    /// is made of: with `automatic` on, the node home `named`; with it off,
+    /// the user's choice (`chosen`); never `home`, none while `on` is false.
+    nonisolated static func backupNode(on: Bool, automatic: Bool, chosen: String, named: String, home: String) -> String {
         guard on else { return "" }
         let normal = { (hex: String) in hex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-        let home = normal(home)
-        for candidate in [normal(chosen), normal(automatic)]
-            where candidate.count == 32 && candidate.allSatisfy(\.isHexDigit) && candidate != home {
-            return candidate
-        }
-        return ""
+        let candidate = normal(automatic ? named : chosen)
+        guard candidate.count == 32, candidate.allSatisfy(\.isHexDigit), candidate != normal(home) else { return "" }
+        return candidate
     }
 
     /// The node in use (`rfedNodeInUse`): `backup` while it is known and
@@ -689,7 +700,7 @@ nonisolated struct RfedBackupLists: Codable, Equatable, Sendable {
 /// APPS-NEW-PROTOCOL-PLAN.md §7, stage 7), beside Settings' switch and the
 /// user's choice. RfedBackup reads and writes it.
 nonisolated struct RfedBackupKept: Codable, Equatable, Sendable {
-    /// The automatic choice of a backup node, once made; "" none.
+    /// The node home named as the backup (`/backup`), once taken; "" none.
     var automatic = ""
     /// The backup's registration is active (§7.1), as far as the hellos this
     /// device said there go: from an active hello said there until a silent

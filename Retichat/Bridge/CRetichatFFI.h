@@ -272,6 +272,9 @@ int32_t retichat_rfed_on_propagation_heard(retichat_rfed_json_cb callback, void 
 /// Each node's rfed.link announce heard, a path response included, to `callback` as JSON
 /// {"node","link","name","version","backup","usable","hops"} (hops null: no path held). One for the process.
 int32_t retichat_rfed_on_node_heard(retichat_rfed_json_cb callback, void *context);
+/// The node at `link` (16 bytes) that home named as the backup, as JSON like the
+/// above when its announce is held; else "null", once its path is asked for.
+char *retichat_rfed_backup_named(const uint8_t *link, uint32_t len);
 /// The hello, then each request of `requests` (a JSON list), in turn on one link
 /// to `node_link` identified as `device`. BLOCKS up to `ceiling_secs`. JSON.
 char *retichat_rfed_hello_then(const uint8_t *node_link, uint32_t len, uint64_t device,

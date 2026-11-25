@@ -68,7 +68,15 @@ final class FakeOps: RfedBackupOps {
     var now: Double = 2_000_000
     var home = A
     var backupOn = true
+    var automatic = true
     var chosen = ""
+    /// What home answers to `/backup`: no node named, unless a test says.
+    var backupAnswer: [String: Any] = ["ok": true, "link": NSNull()]
+    /// The nodes home was asked at, in order.
+    var asks: [String] = []
+    /// What Reticulum holds of each link home may name; a link not here has its path asked for.
+    var held: [String: [String: Any]] = [:]
+    var pathsAsked: [String] = []
     var lists = RfedBackupLists(channels: [node("1"): true], distros: [node("2")], relays: [node("3") + "/" + node("4")])
     var steps: [String] = []
     var logs: [String] = []
@@ -87,6 +95,15 @@ final class FakeOps: RfedBackupOps {
     weak var core: RfedBackupCore?
 
     func ownLists() -> RfedBackupLists { lists }
+    func askBackup(node: String) async -> [String: Any] {
+        asks.append(node)
+        return backupAnswer
+    }
+    func backupNamed(link: String) -> [String: Any]? {
+        if let said = held[link] { return said }
+        pathsAsked.append(link)
+        return nil
+    }
     func hello(node: String) -> RfedHelloSaid {
         let hello = core?.helloAt(node)
         let said = hello.map { ($0.active ? "active" : "silent") + ($0.since.map { " since \($0)" } ?? "") } ?? "none"
@@ -173,50 +190,85 @@ func over(_ core: RfedBackupCore, _ ops: FakeOps) async {
     ops.steps = []
 }
 
-// MARK: - The choice of the backup (§7.3)
+// MARK: - The backup node home names (§7.3; James, 2026-11-25)
 
-@MainActor
-func testTheChoiceIsTheFewestHopsThenTheFirstHeardNeverHome() async {
-    let (core, ops) = backup { $0.backupOn = false }
-    core.nodeHeard(node: C, usable: true, offersBackup: true, hops: 3)
-    core.nodeHeard(node: B, usable: true, offersBackup: true, hops: 1)
-    core.nodeHeard(node: D, usable: true, offersBackup: true, hops: 1)
-    core.nodeHeard(node: A, usable: true, offersBackup: true, hops: 0)
-    check(core.backup.isEmpty, "with backup off no backup node is chosen")
-    ops.backupOn = true
-    core.chooseIfWanted()
-    check(core.backup == B, "wanted: the fewest hops, then the first heard (B before D, never home A) — got \(core.backup.prefix(1))")
-    check(ops.kept?.automatic == B, "the automatic choice is kept across restarts")
-    check(ops.steps == ["hello b silent"], "the new backup is brought in step at once, with a silent hello (\(ops.steps))")
+/// The link addresses home names: B's and C's.
+let LB = node("7"), LC = node("8")
+
+/// A node's announce as app-links hands it over.
+func heardNode(_ node: String, link: String, usable: Bool = true, backup: Bool = true, hops: Int? = 1) -> [String: Any] {
+    ["node": node, "link": link, "usable": usable, "backup": backup, "hops": hops.map { $0 as Any } ?? NSNull()]
 }
 
 @MainActor
-func testTheFirstAnnounceMakesTheChoiceAndItIsKept() async {
-    let (core, _) = backup()
-    core.nodeHeard(node: C, usable: true, offersBackup: true, hops: 4)
-    check(core.backup == C, "with none heard yet, the first such announce makes the choice")
-    core.nodeHeard(node: B, usable: true, offersBackup: true, hops: 1)
-    check(core.backup == C, "kept: a nearer node heard later does not change it")
+func testHomeIsAskedAfterAHelloItAcceptsAndTheNodeItNamesIsTaken() async {
+    let (core, ops) = backup { $0.backupAnswer = ["ok": true, "link": LB]; $0.held[LB] = heardNode(B, link: LB) }
+    check(core.backup.isEmpty, "none named yet: no backup")
+    core.helloOutcome(node: A, accepted: true, reason: nil, active: true)
+    await settle()
+    check(ops.asks == [A], "home is asked for a backup node after the hello it accepts (\(ops.asks))")
+    check(core.backup == B && ops.kept?.automatic == B, "the node it names, its announce held, is the backup, kept across restarts")
+    check(ops.steps == ["hello b silent"], "and brought in step at once, with a silent hello (\(ops.steps))")
+    core.helloOutcome(node: A, accepted: true, reason: nil, active: true)
+    await settle()
+    check(ops.asks == [A], "with a node named, home is not asked again")
 }
 
 @MainActor
-func testOnlyAVersion3NodeThatSaysBackupIsChosen() async {
-    let (core, _) = backup()
-    core.nodeHeard(node: B, usable: false, offersBackup: true, hops: 1)
-    core.nodeHeard(node: C, usable: true, offersBackup: false, hops: 1)
-    check(core.backup.isEmpty, "a node of another version, or one whose announce does not say backup, is not chosen")
-    check(core.nodeHeard(node: A, usable: true, offersBackup: true, hops: 0) == false && core.backup.isEmpty,
-          "home's announce is never the backup")
+func testANamedNodeNotHeldIsTakenFromItsPathResponse() async {
+    let (core, ops) = backup { $0.backupAnswer = ["ok": true, "link": LC] }
+    core.helloOutcome(node: A, accepted: true, reason: nil, active: true)
+    await settle()
+    check(ops.pathsAsked == [LC] && core.named == LC && core.backup.isEmpty,
+          "a link whose announce is not held: its path is asked for, and the backup is not known yet")
+    core.nodeHeard(node: D, link: node("9"), usable: true, offersBackup: true, hops: 0)
+    check(core.backup.isEmpty, "another node's announce is not taken")
+    core.nodeHeard(node: C, link: LC, usable: true, offersBackup: true, hops: 2)
+    check(core.backup == C && core.named == nil && ops.steps == ["hello c silent"],
+          "its path response makes it the backup, brought in step (\(ops.steps))")
 }
 
 @MainActor
-func testTheUserChoiceWinsAndIsNeverHome() async {
+func testOnlyAVersion3NodeThatTakesBackupsOtherThanHomeIsTaken() async {
+    let refused: [([String: Any], String)] = [(heardNode(B, link: LB, usable: false), "a node of another version"),
+                                             (heardNode(B, link: LB, backup: false), "a node whose announce says no backup"),
+                                             (heardNode(A, link: LB), "home itself")]
+    for (said, why) in refused {
+        let (core, ops) = backup { $0.backupAnswer = ["ok": true, "link": LB]; $0.held[LB] = said }
+        core.helloOutcome(node: A, accepted: true, reason: nil, active: true)
+        await settle()
+        check(core.backup.isEmpty && ops.steps.isEmpty, "\(why) is not taken")
+    }
+    // None named, a refusal, no answer: nothing; home is asked again at its next hello.
+    let answers: [[String: Any]] = [["ok": true, "link": NSNull()], ["ok": false, "reason": "no answer"]]
+    for answer in answers {
+        let (core, ops) = backup { $0.backupAnswer = answer }
+        core.helloOutcome(node: A, accepted: true, reason: nil, active: true)
+        await settle()
+        core.helloOutcome(node: A, accepted: true, reason: nil, active: true)
+        await settle()
+        check(ops.asks == [A, A] && core.backup.isEmpty, "nothing named: asked again at home's next hello (\(ops.asks))")
+    }
+    // Backup off, or Automatic Backup Node off: home is not asked.
+    let off: [(FakeOps) -> Void] = [{ $0.backupOn = false }, { $0.automatic = false }]
+    for set in off {
+        let (core, ops) = backup(RfedBackupKept(), set)
+        core.helloOutcome(node: A, accepted: true, reason: nil, active: true)
+        await settle()
+        check(ops.asks.isEmpty, "home is asked only with backup and Automatic Backup Node on")
+    }
+}
+
+@MainActor
+func testAutomaticTakesTheNodeNamedElseTheUsersChoiceNeverHome() async {
     var kept = RfedBackupKept()
     kept.automatic = C
     let (core, ops) = backup(kept) { $0.chosen = D }
-    check(core.backup == D, "the user's choice, over the automatic one")
+    check(core.backup == C, "automatic: the node home named, whatever the field holds")
+    ops.automatic = false
+    check(core.backup == D, "automatic off: the user's choice")
     ops.chosen = A
-    check(core.backup == C, "a choice that is home is no backup: the automatic one stands")
+    check(core.backup.isEmpty, "a choice that is home is no backup")
     ops.backupOn = false
     check(core.backup.isEmpty && core.inUse == A, "backup off: none, and home is in use")
 }
@@ -227,30 +279,40 @@ func testNoBackupGivesUpTheBackupAndClearsTheChoice() async {
     ops.lists.channels[node("5")] = false
     core.registrationsChanged()
     check(ops.steps == ["hello b silent"], "in step: a silent hello at the backup")
+    ops.backupAnswer = ["ok": true, "link": LB]
+    ops.held[LB] = heardNode(B, link: LB)
     core.helloOutcome(node: B, accepted: false, reason: "no_backup", active: false)
     await settle()
-    check(core.kept.automatic.isEmpty && core.backup.isEmpty, "no_backup clears the automatic choice")
-    check(ops.steps == ["hello b silent", "forget b in place of the hello", "close b"],
+    check(core.kept.automatic.isEmpty && core.backup.isEmpty, "no_backup clears the node named")
+    check(Array(ops.steps.prefix(3)) == ["hello b silent", "forget b in place of the hello", "close b"],
           "/forget goes in place of the refused hello, then the link closes (\(ops.steps))")
     check(core.kept.givenUp.isEmpty, "nothing owed there after it")
+    check(ops.asks == [A] && core.backup.isEmpty,
+          "home is asked again at once, and the node that refused is not taken again in this run, named again (\(ops.asks))")
     ops.steps = []
-    core.nodeHeard(node: C, usable: true, offersBackup: true, hops: 2)
-    check(core.backup == C && ops.steps == ["hello c silent"], "another is chosen from the nodes heard, and brought in step")
+    ops.held[LC] = heardNode(C, link: LC, hops: 2)
+    ops.backupAnswer = ["ok": true, "link": LC]
+    core.helloOutcome(node: A, accepted: true, reason: nil, active: true)
+    await settle()
+    check(core.backup == C && ops.steps == ["hello c silent"], "another node named is taken, and brought in step (\(ops.steps))")
 
-    let (chosen, userOps) = backup(inStep(at: D, lists: FakeOps().lists, now: 2_000_000)) { $0.chosen = D }
+    let (chosen, userOps) = backup(inStep(at: D, lists: FakeOps().lists, now: 2_000_000)) { $0.automatic = false; $0.chosen = D }
     userOps.lists.distros = []
     chosen.registrationsChanged()
     chosen.helloOutcome(node: D, accepted: false, reason: "no_backup", active: false)
     await settle()
-    check(userOps.dropped == [D] && chosen.backup.isEmpty, "the user's choice that answers no_backup is dropped from Settings")
+    check(userOps.dropped == [D] && chosen.backup.isEmpty && userOps.asks.isEmpty,
+          "the user's choice that answers no_backup is dropped from Settings; home is not asked with automatic off")
 }
 
 // MARK: - In step (§7.3)
 
 @MainActor
 func testAfterHomesRunTheBackupIsBroughtInStepSilentlyAndClosed() async {
-    let (core, ops) = backup { _ in }
-    core.nodeHeard(node: B, usable: true, offersBackup: true, hops: 1)
+    var kept = RfedBackupKept()
+    kept.automatic = B
+    let (core, ops) = backup(kept)
+    core.registrationsChanged()
     await accept(core, ops, B)
     ops.steps = []
     ops.lists.channels[node("5")] = true
@@ -431,7 +493,7 @@ func testAtAStartHomeIsLinkedFirstAndTheBackupGetsNoHello() async {
     core.runStarted(node: A)
     core.runEnded(node: A)
     check(ops.steps.isEmpty, "until home answers or is found down, nothing is said to the backup (\(ops.steps))")
-    check(!core.nodeHeard(node: A, usable: true, offersBackup: true, hops: 1), "home's announce links home again only while the backup serves")
+    check(!core.nodeHeard(node: A, link: node("9"), usable: true, offersBackup: true, hops: 1), "home's announce links home again only while the backup serves")
     core.linkingHome()
     core.helloOutcome(node: A, accepted: true, reason: nil, active: true)
     core.runStarted(node: A)
@@ -556,6 +618,7 @@ func testAWakeNamingTheBackupLinksThereWithAnActiveHelloAndItServes() async {
 @MainActor
 func testAnotherBackupChosenGivesUpTheOldOneSilentAsItWas() async {
     let (core, ops) = backup(inStep(at: B, lists: FakeOps().lists, now: 2_000_000))
+    ops.automatic = false
     ops.chosen = D
     core.settingsApplied(oldHome: A, oldBackup: B, stackRunning: true)
     check(core.kept.givenUp == [B: false], "B is given up, its hello silent as it was there")
@@ -572,6 +635,7 @@ func testAnInStepRunAtABackupGivenUpDoesNotHoldTheNextBackupsRun() async {
     ops.lists.channels[node("5")] = true
     core.registrationsChanged()
     check(ops.steps == ["hello b silent"] && core.inStepRunning, "an in-step run under way at B")
+    ops.automatic = false
     ops.chosen = D
     core.settingsApplied(oldHome: A, oldBackup: B, stackRunning: true)
     check(ops.steps == ["hello b silent", "hello b silent", "hello d silent"],
@@ -598,6 +662,7 @@ func testAGivenUpNodeWhoseHelloIsRefusedGetsForgetInItsPlace() async {
 @MainActor
 func testAGivenUpNodeThatCannotBeReachedIsLeftToExpire() async {
     let (core, ops) = backup(inStep(at: B, lists: FakeOps().lists, now: 2_000_000))
+    ops.automatic = false
     ops.chosen = C
     core.settingsApplied(oldHome: A, oldBackup: B, stackRunning: true)
     core.linkDown(node: B)
@@ -633,6 +698,7 @@ func testAnotherHomeGivesUpTheOldHomeAtTheNextStartWithAnActiveHello() async {
 func testHomeBecomingTheBackupIsNotGivenUp() async {
     let (core, ops) = backup(inStep(at: B, lists: FakeOps().lists, now: 2_000_000))
     ops.home = E
+    ops.automatic = false
     ops.chosen = A
     core.settingsApplied(oldHome: A, oldBackup: B, stackRunning: true)
     check(core.kept.givenUp == [B: false], "the old home is the backup now: only the old backup is given up")
@@ -642,11 +708,13 @@ func testHomeBecomingTheBackupIsNotGivenUp() async {
 // MARK: - What Settings keeps and shows
 
 func testSettingsState() {
-    check(UserPreferences.backupNode(on: true, chosen: "", automatic: B, home: A) == B, "empty field: the automatic choice")
-    check(UserPreferences.backupNode(on: true, chosen: D.uppercased(), automatic: B, home: A) == D, "a 32-hex entry: the user's choice")
-    check(UserPreferences.backupNode(on: true, chosen: A, automatic: B, home: A) == B, "never home")
-    check(UserPreferences.backupNode(on: true, chosen: "xyz", automatic: A, home: A).isEmpty, "nothing that is not a node, never home")
-    check(UserPreferences.backupNode(on: false, chosen: D, automatic: B, home: A).isEmpty, "backup off: none")
+    check(UserPreferences.backupNode(on: true, automatic: true, chosen: D, named: B, home: A) == B, "automatic: the node home named")
+    check(UserPreferences.backupNode(on: true, automatic: false, chosen: D.uppercased(), named: B, home: A) == D, "automatic off: the user's choice")
+    check(UserPreferences.backupNode(on: true, automatic: true, chosen: D, named: "", home: A).isEmpty, "automatic, none named yet: none")
+    check(UserPreferences.backupNode(on: true, automatic: false, chosen: A, named: B, home: A).isEmpty, "never home")
+    check(UserPreferences.backupNode(on: true, automatic: true, chosen: "", named: A, home: A).isEmpty, "never home, named either")
+    check(UserPreferences.backupNode(on: true, automatic: false, chosen: "xyz", named: B, home: A).isEmpty, "nothing that is not a node")
+    check(UserPreferences.backupNode(on: false, automatic: true, chosen: D, named: B, home: A).isEmpty, "backup off: none")
     check(UserPreferences.nodeInUse(home: A, backup: B, serving: true) == B
               && UserPreferences.nodeInUse(home: A, backup: B, serving: false) == A
               && UserPreferences.nodeInUse(home: A, backup: "", serving: true) == A,
@@ -658,6 +726,9 @@ func testSettingsState() {
     check(UserPreferences.rfedBackupOn(defaults), "the Backup Node switch is on by default")
     defaults.set(false, forKey: "rfed_backup_on")
     check(!UserPreferences.rfedBackupOn(defaults), "off once the user turns it off")
+    check(UserPreferences.rfedBackupAutomatic(defaults), "Automatic Backup Node is on by default")
+    defaults.set(false, forKey: "rfed_backup_automatic")
+    check(!UserPreferences.rfedBackupAutomatic(defaults), "off once the user turns it off")
 
     var kept = RfedBackupKept()
     kept.automatic = B
@@ -673,13 +744,12 @@ func testSettingsState() {
     check(kept.brought?.relays == [E + "/-"] && kept.brought?.channels == [C: true],
           "the lists in the hello's forms: a relay with no bridge, a channel with its wake flag")
 
-    check(RfedBackupSettings.problem(entry: "", home: A) == nil, "an empty Backup RFed Node: automatic")
+    check(RfedBackupSettings.problem(entry: "", home: A) == nil, "an empty Backup RFed Node: none")
     check(RfedBackupSettings.problem(entry: B, home: A) == nil, "32 hex: the user's choice")
     check(RfedBackupSettings.problem(entry: "1234", home: A) != nil, "not 32 hex: said, not saved")
     check(RfedBackupSettings.problem(entry: A.uppercased(), home: A) != nil, "the RFed node itself: said, not saved")
-    check(RfedBackupSettings.placeholder(automatic: B) == "Automatic: \(B)"
-              && RfedBackupSettings.placeholder(automatic: "") == "Automatic: none found yet",
-          "the empty field shows the node chosen")
+    check(RfedBackupSettings.namedLine(named: B) == B && RfedBackupSettings.namedLine(named: "").hasPrefix("Not named yet"),
+          "with Automatic Backup Node on: the node named, or that none is yet")
     check(RfedBackupSettings.inUseLine(home: A, inUse: B)?.contains("backup node bbbbbbbb") == true
               && RfedBackupSettings.inUseLine(home: A, inUse: A) == nil,
           "a line says which node is in use while the backup serves")
@@ -711,6 +781,15 @@ func testTheWiring() {
               && header.contains("int32_t retichat_rfed_on_node_heard(retichat_rfed_json_cb callback, void *context);")
               && proto.contains("_ = retichat_rfed_on_node_heard(jsonTrampoline, keep(\"node heard\", heard))"),
           "on_node_heard is bound as on_propagation_heard is: rfed.rs, the header, RfedProtocol")
+    check(body(ffi, "pub extern \"C\" fn retichat_rfed_backup_named(", "\n}\n").contains("rfed_app::backup_named(&link).to_string()")
+              && header.contains("char *retichat_rfed_backup_named(const uint8_t *link, uint32_t len);")
+              && body(proto, "nonisolated static func backupNamed(linkHex: String)").contains("retichat_rfed_backup_named("),
+          "backup_named is bound: rfed.rs, the header, RfedProtocol")
+    let app = source("Retichat/Services/RfedBackup.swift")
+    check(body(app, "func askBackup(node: String) async -> [String: Any] {").contains("RfedProtocol.request([\"path\": \"/backup\"])")
+              && body(app, "func askBackup(node: String) async -> [String: Any] {").contains("RfedLink.shared.request(nodeHex: node, path: \"/backup\", payload: data)")
+              && app.contains("core.nodeHeard(node: node, link: said[\"link\"] as? String ?? \"\","),
+          "/backup goes on home's link, and each node heard is handed over with its link address")
     check(body(proto, "nonisolated static func setHello(").contains("keepOnce(\"hello:\" + hex(nodeLink) + (active ? \":active\" : \":silent\"), answered)"),
           "a hello set again keeps the callback a hello on its way holds, one for active hellos and one for silent ones")
 
@@ -785,6 +864,8 @@ func testTheWiring() {
           "the extension's node list has the backup, and a wake naming it pulls there")
 
     check(settings.contains("Text(\"Backup Node\")") && settings.contains("Text(\"Backup RFed Node\")")
+              && settings.contains("Toggle(isOn: $vm.rfedBackupAutomatic) {") && settings.contains("Text(\"Automatic Backup Node\")")
+              && settings.contains("Text(vm.backupNamedLine)")
               && settings.contains("if let inUse = vm.nodeInUseLine {")
               && settings.contains("RfedBackup.shared.settingsApplied(oldHome: oldRfedIdentityHash, oldBackup: oldBackup,")
               && !settings.contains("deregisterFrom("),
@@ -794,10 +875,10 @@ func testTheWiring() {
 @main
 enum RfedBackupTests {
     static func main() async {
-        await testTheChoiceIsTheFewestHopsThenTheFirstHeardNeverHome()
-        await testTheFirstAnnounceMakesTheChoiceAndItIsKept()
-        await testOnlyAVersion3NodeThatSaysBackupIsChosen()
-        await testTheUserChoiceWinsAndIsNeverHome()
+        await testHomeIsAskedAfterAHelloItAcceptsAndTheNodeItNamesIsTaken()
+        await testANamedNodeNotHeldIsTakenFromItsPathResponse()
+        await testOnlyAVersion3NodeThatTakesBackupsOtherThanHomeIsTaken()
+        await testAutomaticTakesTheNodeNamedElseTheUsersChoiceNeverHome()
         await testNoBackupGivesUpTheBackupAndClearsTheChoice()
         await testAfterHomesRunTheBackupIsBroughtInStepSilentlyAndClosed()
         await testInStepOnlyWhenTheListsDifferOrTheHelloIsADayOld()

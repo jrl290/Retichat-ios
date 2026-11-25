@@ -35,8 +35,10 @@ class SettingsViewModel: ObservableObject {
     @Published var rfedNodeIdentityHash: String
     @Published var rfedLxmfPropOverride: String
     /// The backup node (RFed-spec-next RFed.md §7.3): the switch, on by
-    /// default, and the user's choice, empty for automatic.
+    /// default; "Automatic Backup Node", on by default, for the node the RFed
+    /// node names (James, 2026-11-25); and the user's choice, used with it off.
     @Published var rfedBackupOn: Bool
+    @Published var rfedBackupAutomatic: Bool
     @Published var rfedBackupNodeIdentityHash: String
     @Published var filterStrangers: Bool
     @Published var defaultTcpEnabled: Bool
@@ -51,6 +53,7 @@ class SettingsViewModel: ObservableObject {
     private var originalRfedNodeIdentityHash: String
     private var originalRfedLxmfPropOverride: String
     private var originalRfedBackupOn: Bool
+    private var originalRfedBackupAutomatic: Bool
     private var originalRfedBackupNodeIdentityHash: String
     private var originalFilterStrangers: Bool
     private var persistedFilterStrangers: Bool
@@ -67,26 +70,28 @@ class SettingsViewModel: ObservableObject {
         needsRestart
     }
 
-    /// The backup switch or the backup node differs from what was saved.
-    /// Applied with no stack restart: RfedBackup gives up the node no longer
-    /// wanted and brings the new one in step (§7.3).
+    /// The backup switch, "Automatic Backup Node" or the backup node differs
+    /// from what was saved. Applied with no stack restart: RfedBackup gives up
+    /// the node no longer wanted, brings the new one in step, and with
+    /// automatic on asks the RFed node for one (§7.3).
     var backupChanged: Bool {
-        rfedBackupOn != originalRfedBackupOn ||
+        rfedBackupOn != originalRfedBackupOn || rfedBackupAutomatic != originalRfedBackupAutomatic ||
         UserPreferences.normalizedHex(rfedBackupNodeIdentityHash) != UserPreferences.normalizedHex(originalRfedBackupNodeIdentityHash)
     }
 
     /// What is wrong with the Backup RFed Node entry, against the RFed node
-    /// entered above it; nil when it may be applied.
+    /// entered above it; nil when it may be applied, or is not shown.
     var backupEntryProblem: String? {
+        guard rfedBackupOn, !rfedBackupAutomatic else { return nil }
         let home = UserPreferences.normalizedHex(rfedNodeIdentityHash)
         return RfedBackupSettings.problem(entry: rfedBackupNodeIdentityHash,
                                           home: home.isEmpty ? UserPreferences.defaultRfedNodeIdentityHash : home)
     }
 
-    /// The empty Backup RFed Node field says the backup is chosen by the app,
-    /// and which node it chose.
-    var backupPlaceholder: String {
-        RfedBackupSettings.placeholder(automatic: RfedBackup.shared.automaticChoice)
+    /// With "Automatic Backup Node" on: the node the RFed node named, or
+    /// that none is named yet.
+    var backupNamedLine: String {
+        RfedBackupSettings.namedLine(named: RfedBackup.shared.namedByHome)
     }
 
     /// Which node is in use while the backup is activated; nil otherwise.
@@ -137,6 +142,7 @@ class SettingsViewModel: ObservableObject {
         self.rfedNodeIdentityHash = prefs.effectiveRfedNodeIdentityHash
         self.rfedLxmfPropOverride = prefs.rfedLxmfPropOverride
         self.rfedBackupOn = prefs.rfedBackupOn
+        self.rfedBackupAutomatic = prefs.rfedBackupAutomatic
         self.rfedBackupNodeIdentityHash = prefs.rfedBackupNodeIdentityHash
         self.filterStrangers = prefs.filterStrangers
         self.defaultTcpEnabled = prefs.defaultTcpEnabled
@@ -148,6 +154,7 @@ class SettingsViewModel: ObservableObject {
         self.originalRfedNodeIdentityHash = prefs.effectiveRfedNodeIdentityHash
         self.originalRfedLxmfPropOverride = prefs.rfedLxmfPropOverride
         self.originalRfedBackupOn = prefs.rfedBackupOn
+        self.originalRfedBackupAutomatic = prefs.rfedBackupAutomatic
         self.originalRfedBackupNodeIdentityHash = prefs.rfedBackupNodeIdentityHash
         self.originalFilterStrangers = prefs.filterStrangers
         self.persistedFilterStrangers = prefs.filterStrangers
@@ -189,7 +196,8 @@ class SettingsViewModel: ObservableObject {
         // are used (UserPreferences); only the explicit override is saved.
         prefs.rfedLxmfPropOverride = rfedLxmfPropOverride
         prefs.rfedBackupOn = rfedBackupOn
-        // Saved only as it may be: empty (automatic), or 32 hex other than the RFed node.
+        prefs.rfedBackupAutomatic = rfedBackupAutomatic
+        // Saved only as it may be: empty (none), or 32 hex other than the RFed node.
         if backupEntryProblem == nil {
             rfedBackupNodeIdentityHash = UserPreferences.normalizedHex(rfedBackupNodeIdentityHash)
             prefs.rfedBackupNodeIdentityHash = rfedBackupNodeIdentityHash
@@ -245,6 +253,7 @@ class SettingsViewModel: ObservableObject {
         rfedNodeIdentityHash = originalRfedNodeIdentityHash
         rfedLxmfPropOverride = originalRfedLxmfPropOverride
         rfedBackupOn = originalRfedBackupOn
+        rfedBackupAutomatic = originalRfedBackupAutomatic
         rfedBackupNodeIdentityHash = originalRfedBackupNodeIdentityHash
         filterStrangers = originalFilterStrangers
         UserPreferences.shared.filterStrangers = originalFilterStrangers
@@ -283,6 +292,7 @@ class SettingsViewModel: ObservableObject {
         originalRfedNodeIdentityHash = rfedNodeIdentityHash
         originalRfedLxmfPropOverride = rfedLxmfPropOverride
         originalRfedBackupOn = rfedBackupOn
+        originalRfedBackupAutomatic = rfedBackupAutomatic
         originalRfedBackupNodeIdentityHash = rfedBackupNodeIdentityHash
         originalFilterStrangers = filterStrangers
         persistedFilterStrangers = filterStrangers
