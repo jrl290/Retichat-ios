@@ -107,6 +107,10 @@ enum NSEChannelPull {
                 result.failed = true
                 break
             }
+            // The active hello at the backup accepted: the app records it (§7.3).
+            if round == 1, let backup, answers[0]["ok"] as? Bool == true {
+                PendingNotification.writeBackupActivated(link: backup.destination)
+            }
             // [true, [post, ...], more]: each post the wire payload after its channel.
             guard answers[1]["ok"] as? Bool == true, let items = answers[1]["items"] as? [String] else {
                 NSLog("[NSE-Channel] pull round %d: refused (%@)", round, answers[1]["reason"] as? String ?? answers[0]["reason"] as? String ?? "?")

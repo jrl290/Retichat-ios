@@ -554,6 +554,24 @@ final class RfedBackupCore {
         return true
     }
 
+    /// The notification extension said an active hello at the backup for a
+    /// wake that named it, and the backup accepted it
+    /// (PendingNotification.takeBackupActivated): the registration there is
+    /// active, and what arrives there waits for the way back. Recorded as the
+    /// app's own activation is; nothing is said now. The next hello home
+    /// accepts, after home's run, makes the registration silent again and
+    /// pulls what waits there (`registrationsChanged`, `answered`).
+    func activatedByExtension(node: String) {
+        let node = Self.normal(node)
+        guard !backup.isEmpty, node == backup else { return }
+        guard !kept.activated || !kept.activationAnswered || !kept.backOwed else { return }
+        kept.activated = true
+        kept.activationAnswered = true
+        kept.backOwed = true
+        keep()
+        ops.log("the notification extension activated the backup \(node.prefix(8)) at a wake: the way back follows home's next hello")
+    }
+
     /// A node's rfed.link announce heard, a path response included: home's,
     /// while the backup serves, links home again (§7.3); that of the node
     /// home named is taken (`take`). True when it was home's and the app is
@@ -790,8 +808,24 @@ final class RfedBackup: RfedBackupOps {
         self.repository = repository
         listen()
         core.started()
+        takeExtensionActivation()
         writeRoute()
         watchAnnounces()
+    }
+
+    /// The notification extension's active hello at the backup for a wake
+    /// that named it (PendingNotification.takeBackupActivated), taken into
+    /// the record at a start and before each hello home accepts is acted
+    /// on: the way back follows that hello's run (§7.3). One for another
+    /// node than the backup now is let go.
+    private func takeExtensionActivation() {
+        guard let link = PendingNotification.takeBackupActivated() else { return }
+        let backup = core.backup
+        guard let mine = RfedLink.destHash(nodeHex: backup), mine.hexString == link else {
+            log("the notification extension activated \(link.prefix(8)), which is not the backup now: nothing recorded")
+            return
+        }
+        core.activatedByExtension(node: backup)
     }
 
     func stackStopped() {
@@ -822,6 +856,7 @@ final class RfedBackup: RfedBackupOps {
     /// A hello's outcome at `node`; `active`, the hello answered (RfedLink).
     func helloOutcome(node: String, answer: [String: Any], active: Bool) {
         let ok = answer["ok"] as? Bool == true
+        if ok, RfedLink.normal(node) == home { takeExtensionActivation() }
         core.helloOutcome(node: node, accepted: ok, reason: ok ? nil : answer["reason"] as? String, active: active)
     }
 

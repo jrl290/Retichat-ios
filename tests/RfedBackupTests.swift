@@ -717,6 +717,25 @@ func testAHomeChangeDropsTheNodeNamedAndAsksTheNewHome() async {
 }
 
 @MainActor
+func testTheExtensionsActivationIsRecordedAndTheWayBackFollowsHomesNextHello() async {
+    let (core, ops) = backup(inStep(at: B, lists: FakeOps().lists, now: 2_000_000))
+    core.activatedByExtension(node: C)
+    check(!core.kept.activated, "an activation of another node than the backup is let go")
+    core.activatedByExtension(node: B)
+    check(core.kept.activated && core.kept.activationAnswered && core.kept.backOwed && ops.kept?.activated == true,
+          "the extension's active hello at the backup: recorded active, the way back owed, kept across restarts")
+    check(ops.steps.isEmpty && !core.serving, "nothing said at once, and the backup does not serve: home first")
+    core.linkingHome()
+    core.helloOutcome(node: A, accepted: true, reason: nil, active: true)
+    core.runStarted(node: A)
+    core.runEnded(node: A)
+    check(ops.steps == ["hello b silent"], "after home's run, the silent hello at the backup (\(ops.steps))")
+    await accept(core, ops, B)
+    check(ops.steps.contains("pull b") && !core.kept.activated && !core.kept.backOwed,
+          "what waited there pulled, and the backup recorded silent (\(ops.steps))")
+}
+
+@MainActor
 func testHomeBecomingTheBackupIsNotGivenUp() async {
     let (core, ops) = backup(inStep(at: B, lists: FakeOps().lists, now: 2_000_000))
     ops.home = E
@@ -880,6 +899,18 @@ func testTheWiring() {
     check(body(registrar, "func hostWake() {").contains("UserPreferences.shared.effectiveRfedBackupNodeIdentityHash"),
           "the hosted wake address acts on a wake naming the backup")
     let nse = source("NotificationService/NotificationService.swift")
+    for pull in ["NotificationService/NSEChannelPull.swift", "NotificationService/NSEDistroPull.swift"] {
+        check(source(pull).contains("if round == 1, let backup, answers[0][\"ok\"] as? Bool == true {\n                PendingNotification.writeBackupActivated(link: backup.destination)"),
+              "\(pull): the extension's active hello at the backup, accepted, is written to the app group")
+    }
+    let pending = source("Retichat/Services/PendingNotification.swift")
+    check(pending.contains("static func writeBackupActivated(link: String)") && pending.contains("static func takeBackupActivated() -> String?")
+              && pending.contains("rfed_backup_activated.txt"), "the app group holds the extension's activation until the app takes it")
+    let appSide = source("Retichat/Services/RfedBackup.swift")
+    check(before(body(appSide, "    func start(repository: ChatRepository) {"), "core.started()", "takeExtensionActivation()")
+              && body(appSide, "    func helloOutcome(node: String, answer: [String: Any], active: Bool) {").contains("if ok, RfedLink.normal(node) == home { takeExtensionActivation() }")
+              && body(appSide, "    private func takeExtensionActivation() {").contains("core.activatedByExtension(node: backup)"),
+          "the app takes it at a start and before each hello home accepts is acted on")
     check(before(nse, "let backup = PendingNotification.readBackupRoute()", "RfedProtocol.openWake(alias: alias, encrypted: encrypted, home: nodes)")
               && nse.contains("channelPull = NSEChannelPull.run(channelHex: channelHex, identityHandle: client.identityHandle,")
               && nse.contains("via: Self.wakeViaBackup)"),
@@ -926,6 +957,7 @@ enum RfedBackupTests {
         await testABackupThatServedGivenUpSaysAnActiveHello()
         await testAnotherHomeGivesUpTheOldHomeAtTheNextStartWithAnActiveHello()
         await testAHomeChangeDropsTheNodeNamedAndAsksTheNewHome()
+        await testTheExtensionsActivationIsRecordedAndTheWayBackFollowsHomesNextHello()
         await testHomeBecomingTheBackupIsNotGivenUp()
         testSettingsState()
         testTheWiring()

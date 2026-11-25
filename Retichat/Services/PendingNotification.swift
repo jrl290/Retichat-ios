@@ -779,6 +779,28 @@ nonisolated enum PendingNotification {
         return decodeDistroPullRoute(text)
     }
 
+    /// NSE side: the extension's active hello at the backup node, whose
+    /// rfed.link is `link`, was accepted for a wake that named it
+    /// (RFed-spec-next RFed.md §7.3): the device's registration there is
+    /// active. The app takes it into its record (`takeBackupActivated`), so
+    /// that the next hello home accepts brings the device back.
+    static func writeBackupActivated(link: String) {
+        guard let dir = containerURL, isHash(link) else { return }
+        try? Data(link.lowercased().utf8).write(to: dir.appendingPathComponent("rfed_backup_activated.txt"),
+                                                 options: .atomic)
+    }
+
+    /// App side: the rfed.link of the backup the extension activated, once
+    /// (the file is removed as it is read); nil when it activated none.
+    static func takeBackupActivated() -> String? {
+        guard let dir = containerURL else { return nil }
+        let file = dir.appendingPathComponent("rfed_backup_activated.txt")
+        guard let text = try? String(contentsOf: file, encoding: .utf8) else { return nil }
+        try? FileManager.default.removeItem(at: file)
+        let link = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return isHash(link) ? link : nil
+    }
+
     private static var nseDistroBlobDir: URL? {
         guard let dir = containerURL else { return nil }
         let blobs = dir.appendingPathComponent("nse_distro_blobs", isDirectory: true)
