@@ -30,8 +30,8 @@ final class UserPreferences {
         // lxmf.propagation hashes derived from the RFed node, and those copies
         // won over the node: a node changed any other way left them pointing
         // at the old one (the simulator, switched back from staging, sent every
-        // propagated message to the staging node). Both are derived at use time
-        // now; drop the copies so none can come back.
+        // propagated message to the staging node). The propagation hash is
+        // derived at use time now; drop the copies so none can come back.
         defaults.removeObject(forKey: Keys.rfedNotifyHash)
         defaults.removeObject(forKey: Keys.lxmfPropagationHash)
         Self.migrateDisplayName(defaults)
@@ -257,19 +257,6 @@ final class UserPreferences {
         get { defaults.string(forKey: Keys.identityPath) }
         set { defaults.set(newValue, forKey: Keys.identityPath) }
     }
-
-    /// Runtime RFed notify-register destination, derived from the RFed node
-    /// in use, so it always follows the node.
-    ///
-    /// After the rfed.notify aspect split this is the canonical probe used
-    /// for UI reachability indicators and as the target for the register
-    /// op. Unregister derives its own hash via `["notify", "unregister"]`.
-    var effectiveRfedNotifyHash: String {
-        Self.rnsDestHash(identityHashHex: effectiveRfedNodeIdentityHash,
-                         app: "rfed", aspects: ["notify", "register"]) ?? ""
-    }
-
-
 
     /// Last known APNs device token (hex string). Stored for re-registration on launch.
     var apnsDeviceToken: String {

@@ -66,8 +66,6 @@ check(channel.contains("RfedLink.setPushHandler(path: RfedLink.pushChannelDelive
       "the channel push goes to the channel client, the LXMF push to the repository")
 check(link.contains("guard let handler = pushHandlers.get(path) else {") && link.contains("return handler(data)"),
       "a push with no taker is refused, not taken")
-// (A doc comment above decodePullResponse still names the stream open; only
-// a request on it would be the old form.)
 check(!link.contains("\"/delivery\"") && !channel.contains("\"/channel/stream/open\"")
           && !channel.contains("channelStreamBind") && !channel.contains("RfedLink.protocolVersion("),
       "no old push name, no stream open, no announced protocol version asked")

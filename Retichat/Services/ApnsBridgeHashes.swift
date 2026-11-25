@@ -10,10 +10,6 @@ import Foundation
 
 enum ApnsBridgeHashes {
     private enum Key {
-        /// Hash of the apns-bridge `apns.register` destination.
-        static let apnsRegistrationHex = "APNSRegistrationDestinationHash"
-        /// Hash of the apns-bridge `apns.relay` destination.
-        static let apnsRelayHex = "APNSRelayDestinationHash"
         /// Hash of the push bridge's `rfed.push` destination (RFed-spec-next
         /// RFed.md §6.4): where the token is registered in the new form, and
         /// the bridge a relay goes through.
@@ -32,36 +28,6 @@ enum ApnsBridgeHashes {
         }
         return dict
     }()
-
-    static var isConfigured: Bool {
-        apnsRegistration != nil && apnsRelay != nil
-    }
-
-    static var apnsRegistrationHex: String? {
-        validatedHex(for: Key.apnsRegistrationHex)
-    }
-
-    static var apnsRegistration: Data? {
-        guard let hex = apnsRegistrationHex else { return nil }
-        return Data(hexString: hex)
-    }
-
-    /// `apns.relay` destination hash.
-    static var apnsRelayHex: String? {
-        validatedHex(for: Key.apnsRelayHex)
-    }
-
-    static var apnsRelay: Data? {
-        guard let hex = apnsRelayHex else { return nil }
-        return Data(hexString: hex)
-    }
-
-    /// Relay-target hash for outbound wake traffic from this device.
-    /// Kept as a named accessor (in addition to `apnsRelayHex`) so call
-    /// sites read intent — "where do I aim the wake packet" — rather than
-    /// a raw plist key.
-    static var effectiveRelayHex: String? { apnsRelayHex }
-    static var effectiveRelay: Data?      { apnsRelay }
 
     private static func validatedHex(for key: String) -> String? {
         guard let value = config[key]?.trimmingCharacters(in: .whitespacesAndNewlines),

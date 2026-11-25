@@ -317,11 +317,6 @@ final class RfedDistroClient: ObservableObject {
     /// register or pull that finishes after the world changed drops its result.
     private var epoch: UInt64 = 0
 
-    /// How many times the stack has been stopped in this process (onStackStopped).
-    /// The start's re-subscription reads it to know its stack was stopped under
-    /// its distro pull (DistroFirst, RfedChannelClient); Android StackRuntime.stops.
-    private(set) var stackStops: UInt64 = 0
-
     /// The (distro handle, epoch) an operation was started for.
     private struct RegKey: Equatable {
         let handle: UInt64
@@ -439,7 +434,6 @@ final class RfedDistroClient: ObservableObject {
     /// In-flight register/pull tasks are NOT cancelled: they finish, see
     /// isCurrent == false and drop their results.
     func onStackStopped() {
-        stackStops &+= 1
         epoch &+= 1
         client = nil
         registeredKey = nil
@@ -719,16 +713,6 @@ final class RfedDistroClient: ObservableObject {
         return outcome
     }
 
-    /// The start's pull (DistroFirst, RfedChannelClient): what the NSE pulled
-    /// and saved, then RFed's queue, every blob of both handed to its sink
-    /// (a sibling's leave applied) before this returns.
-    func pullForStart() async -> DistroFirst.PullOutcome {
-        Self.importNSEBlobs()
-        let outcome = await pullOutcome()
-        await Self.ingested()
-        return outcome
-    }
-
     /// Returns once every blob ingested before the call has been unwrapped on
     /// `blobQueue` (serial) and its main-actor hand-off has run: the barrier
     /// is queued behind them on both, so it is their completion signal, not a
@@ -848,9 +832,9 @@ final class RfedDistroClient: ObservableObject {
         var fields: Data? = nil
     }
 
-    /// Handle one distro blob, from the propagation stream, a pull, or (for
-    /// parity) rfed.delivery. `blob` = dest(16)|encrypted, where dest is the
-    /// distro's lxmf.delivery hash. Safe from any thread.
+    /// Handle one distro blob, from the propagation stream or a pull.
+    /// `blob` = dest(16)|encrypted, where dest is the distro's lxmf.delivery
+    /// hash. Safe from any thread.
     ///
     /// Unwrap and dedup run on `blobQueue`. The seen key is recorded only
     /// after the main-actor hand-off succeeds (fixes Android quirk 5, which

@@ -383,7 +383,7 @@ func subscribingTheLinkPullsAndPushStayTheDevices() {
           "rfed.link identifies as the stack's identity, this device")
     let subscribe = body(channelClient, "private func subscribeOnServer(", "private func loadPersistedChannels() {")
     check(subscribe.contains("RfedProtocol.request([\"path\": \"/channel/subscribe\", \"channel\": RfedProtocol.hex(channelHashData),")
-            && !subscribe.contains("identityPublicKey(") && !subscribe.contains("msgpackSigned("),
+            && !subscribe.contains("identityPublicKey("),
           "subscribing signs nothing: the caller is the link's identity")
     let leave = body(channelClient, "private func leaveHere(", "// MARK: - Channels and the distro")
     check(leave.contains("RfedProtocol.request([\"path\": \"/channel/unsubscribe\",") && !leave.contains("deregisterForChannel("),

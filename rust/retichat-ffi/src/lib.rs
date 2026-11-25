@@ -33,7 +33,6 @@ use std::sync::{Arc, Mutex};
 use reticulum_rust::destination::{Destination, DestinationType};
 use reticulum_rust::ffi as rns;
 use reticulum_rust::identity::Identity;
-use reticulum_rust::packet::Packet;
 use reticulum_rust::transport::Transport;
 
 // ---------------------------------------------------------------------------
@@ -619,243 +618,6 @@ fn link_request_capped(
 }
 
 // ---------------------------------------------------------------------------
-// RFed delivery fallback (legacy inbound channel blob endpoint)
-// ---------------------------------------------------------------------------
-
-type RfedBlobCallback = Option<extern "C" fn(*mut c_void, *const u8, u32)>;
-
-#[derive(Copy, Clone)]
-struct RfedDeliveryCallbackState {
-    callback: RfedBlobCallback,
-    ctx: usize,
-}
-
-struct RfedDeliveryState {
-    dest: Destination,
-}
-
-static RFED_DELIVERY: Mutex<Option<RfedDeliveryState>> = Mutex::new(None);
-static RFED_DELIVERY_CB: Mutex<Option<RfedDeliveryCallbackState>> = Mutex::new(None);
-
-#[no_mangle]
-pub extern "C" fn retichat_rfed_delivery_start(
-    identity_handle: u64,
-    callback: RfedBlobCallback,
-    context: *mut c_void,
-) -> i32 {
-    let identity: Identity = match rns::get_handle::<Identity>(identity_handle) {
-        Some(id) => id,
-        None => {
-            rns::set_error("invalid identity handle".into());
-            return -1;
-        }
-    };
-
-    if RFED_DELIVERY.lock().unwrap().is_some() {
-        let _ = retichat_rfed_delivery_stop();
-    }
-
-    let mut dest = match Destination::new_inbound(
-        Some(identity),
-        DestinationType::Single,
-        "rfed".to_string(),
-        vec!["delivery".to_string()],
-    ) {
-        Ok(d) => d,
-        Err(e) => {
-            rns::set_error(e);
-            return -1;
-        }
-    };
-    // Prove every packet RFed delivers here, so RFed can count a delivery
-    // only when it is proved and queue and push the rest (RFed SPEC §7).
-    // Until 2026-09-26 nothing was proved.
-    if let Err(e) = dest.set_proof_strategy(reticulum_rust::destination::PROVE_ALL) {
-        rns::set_error(e);
-        return -1;
-    }
-
-    *RFED_DELIVERY_CB.lock().unwrap() = Some(RfedDeliveryCallbackState {
-        callback,
-        ctx: context as usize,
-    });
-
-    let packet_cb: Arc<dyn Fn(&[u8], &Packet) + Send + Sync> = Arc::new(move |data: &[u8], _pkt: &Packet| {
-        let guard = RFED_DELIVERY_CB.lock().unwrap();
-        let Some(state) = guard.as_ref() else { return; };
-        let Some(callback) = state.callback else { return; };
-        callback(state.ctx as *mut c_void, data.as_ptr(), data.len() as u32);
-    });
-    dest.set_packet_callback(Some(packet_cb));
-    Transport::register_destination(dest.clone());
-
-    // Keep the compatibility destination published so mixed-version RFed nodes
-    // always have a fresh path back to this device when stream receive is absent.
-    Transport::publish_destination(
-        dest.hash.clone(),
-        Some(std::time::Duration::from_secs(30 * 60)),
-        None,
-    );
-
-    *RFED_DELIVERY.lock().unwrap() = Some(RfedDeliveryState { dest });
-    0
-}
-
-#[no_mangle]
-pub extern "C" fn retichat_rfed_delivery_announce() -> i32 {
-    let mut guard = RFED_DELIVERY.lock().unwrap();
-    if let Some(ref mut state) = *guard {
-        if let Err(e) = state.dest.announce(None, false, None, None, true) {
-            rns::set_error(e);
-            return -1;
-        }
-        return 0;
-    }
-
-    rns::set_error("rfed delivery not started".into());
-    -1
-}
-
-#[no_mangle]
-pub extern "C" fn retichat_rfed_delivery_stop() -> i32 {
-    let mut guard = RFED_DELIVERY.lock().unwrap();
-    if let Some(state) = guard.take() {
-        Transport::unpublish_destination(&state.dest.hash);
-        Transport::deregister_destination(&state.dest.hash);
-    }
-    *RFED_DELIVERY_CB.lock().unwrap() = None;
-    0
-}
-
-// ---------------------------------------------------------------------------
-// Mesh wake: this device as its own RFed Notify relay
-// ---------------------------------------------------------------------------
-//
-// RFed wakes a device through every notify relay it registered (RFed-spec
-// Notify.md). A relay the device hosts itself, `rfed.notify` under its own
-// identity, gets that wake over the mesh: through a Bluetooth RTNode or RNode
-// the packet wakes or relaunches a suspended Retichat, where APNs cannot
-// reach a phone with no internet. rfed records the device's key when it
-// registers the relay (RFed-rust notify/rns.rs remember_self_hosted_relay)
-// and sends the wake as one encrypted DATA packet, unproved.
-
-type NotifyWakeCallback = Option<extern "C" fn(*mut c_void, *const u8, u32)>;
-
-#[derive(Copy, Clone)]
-struct NotifyWakeCallbackState {
-    callback: NotifyWakeCallback,
-    ctx: usize,
-}
-
-static NOTIFY_RELAY: Mutex<Option<Destination>> = Mutex::new(None);
-static NOTIFY_RELAY_CB: Mutex<Option<NotifyWakeCallbackState>> = Mutex::new(None);
-
-/// This device's `rfed.notify`: the name rfed builds a self-hosted relay's
-/// wake under (RFed-rust notify/rns.rs RELAY_WAKE_NAMES).
-fn notify_relay_destination(identity: Identity) -> Result<Destination, String> {
-    Destination::new_inbound(
-        Some(identity),
-        DestinationType::Single,
-        "rfed".to_string(),
-        vec!["notify".to_string()],
-    )
-}
-
-/// Host `rfed.notify` under `identity_handle`'s identity, hand each wake's
-/// payload (RFed-spec Notify.md "Wake packet") to `callback` on a Transport
-/// thread, and publish it (announced at once, on every interface up-edge
-/// and every 30 minutes, SUBSYSTEMS.md §2) so rfed has a path to it. Writes
-/// the 16-byte destination hash, the relay hash to register, to `out_hash`.
-#[no_mangle]
-pub extern "C" fn retichat_notify_relay_start(
-    identity_handle: u64,
-    callback: NotifyWakeCallback,
-    context: *mut c_void,
-    out_hash: *mut u8,
-) -> i32 {
-    if out_hash.is_null() {
-        rns::set_error("out_hash is null".into());
-        return -1;
-    }
-    let identity: Identity = match rns::get_handle::<Identity>(identity_handle) {
-        Some(id) => id,
-        None => {
-            rns::set_error("invalid identity handle".into());
-            return -1;
-        }
-    };
-
-    let _ = retichat_notify_relay_stop();
-
-    let mut dest = match notify_relay_destination(identity) {
-        Ok(d) => d,
-        Err(e) => {
-            rns::set_error(e);
-            return -1;
-        }
-    };
-
-    *NOTIFY_RELAY_CB.lock().unwrap() = Some(NotifyWakeCallbackState {
-        callback,
-        ctx: context as usize,
-    });
-
-    let packet_cb: Arc<dyn Fn(&[u8], &Packet) + Send + Sync> = Arc::new(move |data: &[u8], _pkt: &Packet| {
-        let guard = NOTIFY_RELAY_CB.lock().unwrap();
-        let Some(state) = guard.as_ref() else { return; };
-        let Some(callback) = state.callback else { return; };
-        callback(state.ctx as *mut c_void, data.as_ptr(), data.len() as u32);
-    });
-    dest.set_packet_callback(Some(packet_cb));
-    Transport::register_destination(dest.clone());
-    Transport::publish_destination(
-        dest.hash.clone(),
-        Some(std::time::Duration::from_secs(30 * 60)),
-        None,
-    );
-
-    unsafe { std::ptr::copy_nonoverlapping(dest.hash.as_ptr(), out_hash, 16) };
-    *NOTIFY_RELAY.lock().unwrap() = Some(dest);
-    0
-}
-
-/// Stop hosting `rfed.notify` (a no-op when not started).
-#[no_mangle]
-pub extern "C" fn retichat_notify_relay_stop() -> i32 {
-    if let Some(dest) = NOTIFY_RELAY.lock().unwrap().take() {
-        Transport::unpublish_destination(&dest.hash);
-        Transport::deregister_destination(&dest.hash);
-    }
-    *NOTIFY_RELAY_CB.lock().unwrap() = None;
-    0
-}
-
-#[cfg(test)]
-mod notify_relay_tests {
-    use super::*;
-
-    /// rfed wakes a self-hosted relay at the hash it derives from the key it
-    /// recorded at registration, under `rfed.notify`
-    /// (notify/rns.rs relay_wake_destination): the device must host exactly
-    /// that hash.
-    #[test]
-    fn the_hosted_relay_is_the_hash_rfed_derives_from_the_registrants_key() {
-        let device = Identity::new(true);
-        let public = Identity::from_public_key(&device.get_public_key().unwrap()).unwrap();
-        let hosted = notify_relay_destination(device).unwrap();
-        let derived = Destination::new_outbound(
-            Some(public),
-            DestinationType::Single,
-            "rfed".to_string(),
-            vec!["notify".to_string()],
-        )
-        .unwrap();
-        assert_eq!(hosted.hash.len(), 16);
-        assert_eq!(hosted.hash, derived.hash);
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Channel crypto
 // ---------------------------------------------------------------------------
 
@@ -952,78 +714,6 @@ pub extern "C" fn retichat_channel_decrypt(
     }
 }
 
-/// Compute a PoW stamp for a channel SEND packet.
-///
-/// `payload` is the entire wire payload that will be sent BEFORE the stamp
-/// is appended — i.e. `channel_id_hash(16) | EC_encrypted_tail`.
-/// `cost` is the `stamp_cost` value the rfed node returned in its
-/// `/rfed/subscribe` response.
-///
-/// Returns a heap-allocated 32-byte stamp (free with `lxmf_free_bytes`).
-/// Returns NULL when `cost == 0` (no stamp required) — `*out_len` set to 0.
-/// Returns NULL on failure (e.g. the PoW search ran out of iterations
-/// without finding a stamp meeting `cost`); call `lxmf_last_error` for
-/// the reason.
-///
-/// ─── STAMP CONTRACT — DO NOT BREAK ─────────────────────────────────────
-///   * `transient_id = identity::full_hash(payload)`
-///   * `workblock    = LXStamper::stamp_workblock(transient_id, 16)`
-///   * `stamp_value(workblock, stamp) >= cost`
-///   * `STAMP_EXPAND_ROUNDS = 16` MUST match
-///     `RFed-rust/rfed/src/destinations.rs::STAMP_EXPAND_ROUNDS`.
-///   * `payload` MUST be byte-identical to what the rfed SEND handler
-///     sees as `data[..data.len() - LXStamper::STAMP_SIZE]`.  Any change
-///     to wire format → both sides must change in lock-step.
-///
-/// See `RFed-rust/rfed/src/config.rs` (TierPolicy section) and
-/// `/memories/repo/retichat-rfed-channel-integration.md` for the full
-/// contract and historical regressions.
-#[no_mangle]
-pub extern "C" fn retichat_compute_channel_stamp(
-    payload: *const u8,
-    payload_len: u32,
-    cost: u32,
-    out_len: *mut u32,
-) -> *mut u8 {
-    use reticulum_rust::lxstamper::LXStamper;
-    if cost == 0 {
-        unsafe {
-            *out_len = 0;
-        }
-        return std::ptr::null_mut();
-    }
-    let data = slice_from_raw(payload, payload_len);
-    let transient_id = reticulum_rust::identity::full_hash(&data);
-    let workblock = LXStamper::stamp_workblock(&transient_id, 16);
-    let (stamp, value) = LXStamper::generate_stamp(&transient_id, cost, 16);
-    // generate_stamp no longer returns a sub-cost stamp when it gives up — it
-    // returns None — so the workaround this comment used to describe is gone.
-    // The check stays: it still catches a workblock mismatch against the SAME
-    // workblock the rfed node uses, rather than letting the node reject it.
-    let stamp = stamp.unwrap_or_default();
-    if value < cost || !LXStamper::stamp_valid(&stamp, cost, &workblock) {
-        rns::set_error(format!(
-            "stamp PoW failed: required cost={} but achieved value={} (payload_len={}). \
-             Either iteration cap exceeded or workblock mismatch.",
-            cost,
-            value,
-            data.len()
-        ));
-        unsafe {
-            *out_len = 0;
-        }
-        return std::ptr::null_mut();
-    }
-    let len = stamp.len() as u32;
-    let mut boxed = stamp.into_boxed_slice();
-    let ptr = boxed.as_mut_ptr();
-    std::mem::forget(boxed);
-    unsafe {
-        *out_len = len;
-    }
-    ptr
-}
-
 // ---------------------------------------------------------------------------
 // LXMF channel pack / unpack  (AUTHORITATIVE FORMAT)
 // ---------------------------------------------------------------------------
@@ -1116,8 +806,8 @@ fn channel_out_buffer(bytes: Vec<u8>, out_len: *mut u32) -> *mut u8 {
 }
 
 /// Build a channel post (an LXMF message addressed to the channel) and pack
-/// it into the on-wire payload. The caller appends the optional PoW stamp
-/// and sends `output[8..]` as the `rfed.channel` SEND payload.
+/// it into the on-wire payload. The caller sends `output[8..]` in
+/// `/channel/publish`: its first 16 bytes as the channel, the rest as the post.
 ///
 /// Inputs:
 ///   * `name_ptr`            — channel name (UTF-8 C string), e.g. "public.general"
@@ -1263,30 +953,6 @@ fn emit_error(out_len: *mut u32, message: String) -> *mut u8 {
     std::ptr::null_mut()
 }
 
-/// msgpack payload for `/rfed/distro/register` and `/rfed/distro/unregister`.
-///
-/// Signed with the DISTRO key over the device public key — that signature is
-/// what proves the caller may enrol a device under this distro.
-#[no_mangle]
-pub extern "C" fn retichat_distro_register_payload(
-    device_handle: u64,
-    distro_handle: u64,
-    out_len: *mut u32,
-) -> *mut u8 {
-    let (Some(device), Some(distro)) = (
-        distro_identity(device_handle, "device"),
-        distro_identity(distro_handle, "distro"),
-    ) else {
-        unsafe { *out_len = 0; }
-        return std::ptr::null_mut();
-    };
-
-    match lxmf_rust::distro::register_payload(&device, &distro) {
-        Ok(bytes) => emit_buffer(bytes, out_len),
-        Err(e) => emit_error(out_len, e),
-    }
-}
-
 /// Seal the packed message `packed` for the distro sync proof (RFed SPEC §17.13;
 /// DISTRO-SYNC-PROOF-DESIGN.md §5.1), once, when the outbox owes it: encrypt it to
 /// the distro D (`distro_handle`, which must hold D's private key) and sign the
@@ -1320,51 +986,6 @@ pub extern "C" fn retichat_distro_seal(
             out.extend_from_slice(&sealed.sealed);
             emit_buffer(out, out_len)
         }
-        Err(e) => emit_error(out_len, e),
-    }
-}
-
-/// msgpack payload for `/rfed/distro/list`.
-#[no_mangle]
-pub extern "C" fn retichat_distro_list_payload(distro_handle: u64, out_len: *mut u32) -> *mut u8 {
-    let Some(distro) = distro_identity(distro_handle, "distro") else {
-        unsafe { *out_len = 0; }
-        return std::ptr::null_mut();
-    };
-    match lxmf_rust::distro::list_payload(&distro) {
-        Ok(bytes) => emit_buffer(bytes, out_len),
-        Err(e) => emit_error(out_len, e),
-    }
-}
-
-/// msgpack payload for `/rfed/distro/announce`.
-///
-/// RFed only ever learns the distro public key, so it cannot sign an announce
-/// for the distro address itself. Without this the address resolves nowhere.
-///
-/// `announce_name/_len` is the raw UTF-8 Announce Display Name
-/// (DISPLAY_NAMES.md §2.2), NULL/0 for none. The announce app_data is
-/// `[name | nil, nil, [0xD0]]`, the name cleaned with the announce rules.
-/// (Until 2026-09-27 this argument was caller app_data; every caller passed
-/// NULL, which still means "no name".)
-#[no_mangle]
-pub extern "C" fn retichat_distro_announce_payload(
-    distro_handle: u64,
-    announce_name: *const u8,
-    announce_name_len: u32,
-    out_len: *mut u32,
-) -> *mut u8 {
-    let Some(distro) = distro_identity(distro_handle, "distro") else {
-        unsafe { *out_len = 0; }
-        return std::ptr::null_mut();
-    };
-    let name = if announce_name.is_null() || announce_name_len == 0 {
-        None
-    } else {
-        Some(slice_from_raw(announce_name, announce_name_len))
-    };
-    match lxmf_rust::distro::announce_payload(&distro, name.as_deref()) {
-        Ok(bytes) => emit_buffer(bytes, out_len),
         Err(e) => emit_error(out_len, e),
     }
 }
@@ -2847,18 +2468,6 @@ mod display_name_bridge_tests {
         assert!(unpack_bytes(&channel, &forged).is_none());
         assert!(rns::take_error().unwrap_or_default().contains("key binding"));
         assert_eq!(Identity::recall_public_key(&victim_hash), None);
-    }
-
-    #[test]
-    fn distro_announce_payload_takes_the_announce_name() {
-        let identity = Identity::new(true);
-        let handle = rns::store_handle(identity);
-        let mut len = 0u32;
-        let name = b"Alice";
-        let named = take(retichat_distro_announce_payload(handle, name.as_ptr(), name.len() as u32, &mut len), len);
-        assert!(named.windows(7).any(|w| w == [0x93, 0xc4, 0x05, b'A', b'l', b'i', b'c']), "[bin \"Alice\", nil, [0xD0]]");
-        let bare = take(retichat_distro_announce_payload(handle, std::ptr::null(), 0, &mut len), len);
-        assert!(bare.windows(4).any(|w| w == [0x93, 0xc0, 0xc0, 0x91]), "[nil, nil, [0xD0]]");
     }
 
     #[test]

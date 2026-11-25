@@ -47,15 +47,6 @@ protocol MessageStateCallback: AnyObject {
     @MainActor func onMessageState(hash: Data, state: UInt8)
 }
 
-/// Receives inbound RFed channel blobs from the local `rfed.delivery`
-/// compatibility destination.
-///
-/// Fired from a Rust background thread. Implementations that touch actor-bound
-/// or UI state must hop themselves.
-protocol RfedBlobCallback: AnyObject {
-    func onRfedBlob(_ blob: Data)
-}
-
 // MARK: - Message delivery method constants
 
 enum LxmfMethod {
@@ -82,7 +73,6 @@ final class RetichatBridge: @unchecked Sendable {
     private weak var messageCallback: MessageCallback?
     private weak var announceCallback: AnnounceCallback?
     private weak var messageStateCallback: (any MessageStateCallback)?
-    private weak var rfedBlobCallback: RfedBlobCallback?
 
     private init() {}
 
@@ -119,41 +109,6 @@ final class RetichatBridge: @unchecked Sendable {
         if !client.setMessageStateCallback(messageStateTrampoline, context: ctx) {
             print("[RetichatBridge] wireCallbacks: setMessageStateCallback FAILED")
         }
-    }
-
-    func rfedDeliveryStart(identityHandle: UInt64, callback: RfedBlobCallback) -> Bool {
-        rfedBlobCallback = callback
-        let ctx = Unmanaged.passUnretained(self).toOpaque()
-        let ok = retichat_rfed_delivery_start(identityHandle, rfedBlobTrampoline, ctx) == 0
-        if !ok {
-            rfedBlobCallback = nil
-        }
-        return ok
-    }
-
-    func rfedDeliveryAnnounce() -> Bool {
-        retichat_rfed_delivery_announce() == 0
-    }
-
-    func rfedDeliveryStop() -> Bool {
-        let ok = retichat_rfed_delivery_stop() == 0
-        rfedBlobCallback = nil
-        return ok
-    }
-
-    /// Host this device's own RFed Notify relay (`rfed.notify`, MeshWake.swift).
-    /// Each wake is posted as `MeshWake.received`. The relay hash to register
-    /// with RFed, or nil when it could not start.
-    func meshWakeStart(identityHandle: UInt64) -> Data? {
-        var hash = [UInt8](repeating: 0, count: 16)
-        guard retichat_notify_relay_start(identityHandle, meshWakeTrampoline, nil, &hash) == 0 else {
-            return nil
-        }
-        return Data(hash)
-    }
-
-    func meshWakeStop() {
-        _ = retichat_notify_relay_stop()
     }
 
     // MARK: - Last error
@@ -436,24 +391,6 @@ final class RetichatBridge: @unchecked Sendable {
     // Raw `channelEncrypt`/`channelDecrypt` of an arbitrary plaintext
     // bypasses signature verification and is intentionally NOT exposed.
 
-    /// Compute a PoW stamp for `payload` (channel_hash || ciphertext) using the given cost.
-    /// Returns nil when cost == 0 (no stamp needed). Blocks until the nonce is found.
-    nonisolated func channelComputeStamp(payload: Data, cost: Int32) -> Data? {
-        guard cost > 0 else { return nil }
-        var outLen: UInt32 = 0
-        guard let ptr = payload.withUnsafeBytes({ buf in
-            retichat_compute_channel_stamp(
-                buf.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                UInt32(payload.count),
-                UInt32(cost),
-                &outLen
-            )
-        }) else { return nil }
-        let data = Data(bytes: ptr, count: Int(outLen))
-        lxmf_free_bytes(ptr, outLen)
-        return data
-    }
-
     // MARK: - Channel LXMF pack / unpack
     //
     // CHANNEL MESSAGES ARE LXMF PACKAGES. The `lxmfData` blob produced here
@@ -696,10 +633,6 @@ final class RetichatBridge: @unchecked Sendable {
         Task { @MainActor in
             bridge.messageStateCallback?.onMessageState(hash: hash, state: state)
         }
-    }
-
-    func handleRfedBlob(_ blob: Data) {
-        rfedBlobCallback?.onRfedBlob(blob)
     }
 }
 
@@ -1480,29 +1413,5 @@ private func messageStateTrampoline(
 
     let hashData = msgHash.map { Data(bytes: $0, count: Int(hashLen)) } ?? Data()
     bridge.handleMessageState(hash: hashData, state: state)
-}
-
-/// Called from Rust on a background thread when a blob arrives on the local
-/// legacy `rfed.delivery` endpoint.
-private func rfedBlobTrampoline(
-    context: UnsafeMutableRawPointer?,
-    blob: UnsafePointer<UInt8>?, blobLen: UInt32
-) {
-    guard let context = context else { return }
-    let bridge = Unmanaged<RetichatBridge>.fromOpaque(context).takeUnretainedValue()
-
-    let blobData = blob.map { Data(bytes: $0, count: Int(blobLen)) } ?? Data()
-    bridge.handleRfedBlob(blobData)
-}
-
-/// Called from Rust on a Transport thread when an RFed wake reaches this
-/// device's own `rfed.notify` (MeshWake.swift).
-private func meshWakeTrampoline(
-    context: UnsafeMutableRawPointer?,
-    payload: UnsafePointer<UInt8>?, payloadLen: UInt32
-) {
-    let data = payload.map { Data(bytes: $0, count: Int(payloadLen)) } ?? Data()
-    NotificationCenter.default.post(name: MeshWake.received, object: nil,
-                                    userInfo: [MeshWake.payloadKey: data])
 }
 

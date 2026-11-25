@@ -192,8 +192,8 @@ class SettingsViewModel: ObservableObject {
         prefs.rtnodeBluetoothEnabled = rtnodeBluetoothEnabled
         prefs.autoInterfaceEnabled = autoInterfaceEnabled
         prefs.rfedNodeIdentityHash = rfedNodeIdentityHash
-        // rfed.notify and lxmf.propagation are derived from the node when they
-        // are used (UserPreferences); only the explicit override is saved.
+        // lxmf.propagation is derived from the node when it is used
+        // (UserPreferences); only the explicit override is saved.
         prefs.rfedLxmfPropOverride = rfedLxmfPropOverride
         prefs.rfedBackupOn = rfedBackupOn
         prefs.rfedBackupAutomatic = rfedBackupAutomatic

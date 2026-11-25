@@ -7,29 +7,20 @@
 //
 // Run from the workspace root with:
 //
-//   { echo 'import Foundation'; \
-//     sed -n '/^\/\/ BEGIN NSEDistroPullDecoder/,/^\/\/ END NSEDistroPullDecoder/p' \
-//     Retichat-ios/NotificationService/NSEDistroPull.swift; } \
-//     > /private/tmp/claude-501/NSEDistroPullDecoder.swift && \
 //   swiftc -o /private/tmp/claude-501/nse-distro-pull \
-//     /private/tmp/claude-501/NSEDistroPullDecoder.swift \
 //     Retichat-ios/Retichat/Bridge/LxmfFields.swift \
 //     Retichat-ios/Retichat/Services/PendingNotification.swift \
 //     Retichat-ios/tests/NSEDistroPullTests.swift && \
 //     /private/tmp/claude-501/nse-distro-pull
 //
-// The decoder and the blob store run for real (the store against a scratch
-// directory, never the App Group). The NSE and app wiring needs UIKit, the
-// FFI and SwiftData, so it is asserted on the source, like
-// NSEDeliveryHandOffTests.swift.
+// The blob store runs for real (against a scratch directory, never the App
+// Group). The NSE and app wiring needs UIKit, the FFI and SwiftData, so it is
+// asserted on the source, like NSEDeliveryHandOffTests.swift.
 //
 // Since the move to RFed's version 3 (6f0ebd3) the NSE says the hello, then
 // `/distro/pull`, on one link to the home node's rfed.link identified as this
 // device (RfedProtocol.helloThen; RFed-spec-next RFed.md §3.1, §5.4), and the
 // answer is a page, [true, [message, ...], more], which app-links reads.
-// NSEDistroPullDecoder, the old envelope's decoder, has no caller since: the
-// first two tests guard it only while it stays in NSEDistroPull.swift (the
-// run command extracts it, so its removal takes them with it).
 
 import Foundation
 
@@ -43,29 +34,6 @@ let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingL
 
 func source(_ path: String) -> String {
     (try? String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)) ?? ""
-}
-
-func bin(_ d: [UInt8]) -> [UInt8] { [0xC4, UInt8(d.count)] + d }
-
-func testDecodesPairsAndMore() {
-    let hash = [UInt8](repeating: 0xD1, count: 16)
-    let a: [UInt8] = hash + [1, 2, 3]
-    let b: [UInt8] = hash + [4, 5]
-    let bytes: [UInt8] = [0x92, 0x92] + [0x92] + bin(hash) + bin(a) + [0x92] + bin(hash) + bin(b) + [0xC3]
-    guard let (blobs, more) = NSEDistroPullDecoder.decode(Data(bytes)) else {
-        check(false, "a well-formed pull response decodes")
-        return
-    }
-    check(blobs == [Data(a), Data(b)], "the blobs, in order")
-    check(more, "more pending")
-
-    let empty = NSEDistroPullDecoder.decode(Data([0x92, 0x90, 0xC2]))
-    check(empty?.0.isEmpty == true && empty?.1 == false, "an empty pull decodes")
-}
-
-func testAnErrorCodeOrTruncationIsNotAPull() {
-    check(NSEDistroPullDecoder.decode(Data([0xCC, 0xF2])) == nil, "an error code (bare integer) is not a pull")
-    check(NSEDistroPullDecoder.decode(Data([0x92, 0x91, 0x92, 0xC4, 0x10])) == nil, "a truncated response is rejected")
 }
 
 func testSavedBlobsComeBackOnceInOrder() {
@@ -209,8 +177,6 @@ func testTheMorePendingLineCountsTheRoundsThatRan() {
 @main
 enum NSEDistroPullTests {
     static func main() {
-        testDecodesPairsAndMore()
-        testAnErrorCodeOrTruncationIsNotAPull()
         testSavedBlobsComeBackOnceInOrder()
         testThePullRouteRoundTrips()
         testTheWiring()

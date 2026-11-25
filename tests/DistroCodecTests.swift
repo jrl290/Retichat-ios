@@ -50,28 +50,6 @@ enum DistroCodecTests {
               "reject lxma:// contact link")
         check(DistroCodec.parsePrivateKey("") == nil, "reject empty")
 
-        // isAffirmative
-        check(DistroCodec.isAffirmative(Data([0xC3])), "affirmative: true")
-        check(DistroCodec.isAffirmative(Data([0x91, 0xC3])), "affirmative: [true]")
-        check(DistroCodec.isAffirmative(Data([0x92, 0xC3, 0xC0])), "affirmative: [true, nil]")
-        check(!DistroCodec.isAffirmative(Data([0xC2])), "not affirmative: false")
-        check(!DistroCodec.isAffirmative(Data([0x91, 0xC2])), "not affirmative: [false]")
-        check(!DistroCodec.isAffirmative(Data([0x90])), "not affirmative: []")
-        check(!DistroCodec.isAffirmative(Data()), "not affirmative: empty")
-        check(!DistroCodec.isAffirmative(nil), "not affirmative: nil")
-        // A slice whose startIndex is not 0 must still read its own bytes.
-        let sliced = Data([0x00, 0x91, 0xC3]).dropFirst()
-        check(DistroCodec.isAffirmative(sliced), "affirmative: non-zero-based slice")
-
-        // msgpackNil
-        check(DistroCodec.msgpackNil == Data([0xC0]), "msgpackNil is 0xC0")
-
-        // pullErrorCode
-        check(DistroCodec.pullErrorCode(Data([0xF1])) == 0xF1, "pull error: raw byte")
-        check(DistroCodec.pullErrorCode(Data([0xCC, 0xF4])) == 0xF4, "pull error: msgpack uint8")
-        // [[], false] — an empty pull envelope
-        check(DistroCodec.pullErrorCode(Data([0x92, 0x90, 0xC2])) == nil, "pull envelope is not an error")
-
         // seenKey / appendSeen
         check(DistroCodec.seenKey(sourceHex: "ab", timestamp: 1.5) == "ab:1.5", "seenKey format")
         let seen1 = DistroCodec.appendSeen(["a", "b"], key: "c")

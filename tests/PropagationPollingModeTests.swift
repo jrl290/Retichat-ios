@@ -240,8 +240,6 @@ func testStartUpSyncFollowsTheBinding() {
         // pulls opened a link per pull over LoRa. A run holds it to its end.
         check(link.contains("guard holdsNoLink(nodeHex: nodeHex), runs[Self.normal(nodeHex)] == nil, csm.slowRouteIdle(destHash: dest),"),
               "a link the device doesn't hold closes only when no run holds it and no request waits")
-        let held = try sourceFile(["Retichat", "Services", "ConnectionStateManager.swift"])
-        check(held.contains("await ops.inOneRun {\n                for entry in owed {"), "the sends owed at an ACTIVE edge are one run")
         let distro = try sourceFile(["Retichat", "Services", "RfedDistroClient.swift"])
         check(distro.contains("await RfedLink.shared.holding(nodeHexes: [rfedNode]) {\n            for round in 1...Self.pullRoundsMax {"),
               "a distro pull's pages are one run")
@@ -282,10 +280,6 @@ func testStartUpSyncFollowsTheBinding() {
         let collect = try sourceFile(["Retichat", "Services", "RfedCollect.swift"])
         check(collect.contains("await RfedHello.shared.collect(nodeHex: node)") && !link.contains("collector"),
               "a device that holds no link collects by the hello, which brings LXMF before the channels")
-        // The collection's channels are the hello run's, with push on only
-        // over a slow route (checked above): RfedCollect no longer calls
-        // RfedChannelClient.pullPushChannels, which has no caller since 6f0ebd3.
-        check(!collect.contains("pullPushChannels"), "the collection pulls the channels by the hello's run")
     } catch {
         check(false, "reads ChatRepository source", String(describing: error))
     }

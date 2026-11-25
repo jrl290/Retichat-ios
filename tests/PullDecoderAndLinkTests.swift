@@ -12,47 +12,27 @@
 // These are the iOS-side regression tests for the bug fixes that produced
 // the current PULL paging + link-management behaviour:
 //
-//   1. `decodePullResponse` decodes the 2-element envelope
-//        [ [[bin(16) channel_hash, bin(*) blob], ...], Bool more_pending ]
-//      shipped by `rfed.delivery /rfed/pull`.  This is a copy of the
-//      production decoder in `RfedChannelClient.swift` — when the production
-//      decoder changes the copy here MUST be updated in lockstep, otherwise
-//      this script silently passes against the wrong shape.
-//      Since the move to RFed's version 3 (6f0ebd3) nothing calls it: the pull
-//      is `/channel/pull` with the channel, answered by a page [true, [post, ...],
-//      more] (RFed-spec-next RFed.md §3.5, §4.4), which app-links reads
-//      (RfedProtocol.page). Items 1-3 guard the helper only while it stays;
-//      a check below fails once it goes, so they go with it.
-//
-//   2. The historical bounds-check bug (`limitedBy: endIndex` compared with
-//      `!= endIndex` instead of `!= nil`) returned a valid index when the
-//      requested length ran past the buffer.  We assert that truncated
-//      buffers now decode to nil instead of crashing or returning garbage.
-//
-//   3. bin32 / array32 tags decode correctly — earlier code only handled the
-//      fixarray and bin8/bin16 paths.
-//
-//   4. Reachability-generation primitive: a monotonic Int that bumps only on the
+//   1. Reachability-generation primitive: a monotonic Int that bumps only on the
 //      transition INTO `.connected`.  Stays put while `.connected` is held.
 //      Bumps again on every fresh re-establishment.  Wraps with `&+=` so a
 //      decade of reconnects doesn't trap.
 //
-//   5. Refcounted retain/release pattern for the link-status monitor: the
+//   2. Refcounted retain/release pattern for the link-status monitor: the
 //      timer is started on the first retain and cancelled only on the LAST
 //      release.  Two surfaces (Settings + channel chat) must be able to
 //      observe concurrently without one cancelling the other.
 //
-//   6. Channel-stream filter policy: the persistent `rfed.channel.stream`
+//   3. Channel-stream filter policy: the persistent `rfed.channel.stream`
 //      link keeps a runtime-only filter set of channels whose conversation
 //      screen has been opened in this process. Subscribed-but-never-opened
 //      channels do not stream live, and opened channels remain in the set
 //      until process teardown or unsubscribe.
 //
-//   7. App-link request ownership policy: only the live RFed stream endpoints
+//   4. App-link request ownership policy: only the live RFed stream endpoints
 //      use held persistent links. Channel backlog pull stays on the ephemeral
 //      path and uses a one-shot raw request after AppLinks reports readiness.
 //
-//   8. Source-level hooks: channel backlog pull must go on rfed.link as
+//   5. Source-level hooks: channel backlog pull must go on rfed.link as
 //      `/channel/pull` with the channel (app-links' request), read as a page,
 //      and the channel conversation must trigger that pull again on app
 //      foreground.
@@ -90,274 +70,6 @@ func sourceFragment(_ source: String, start: String, end: String) -> String? {
         return nil
     }
     return String(source[startRange.lowerBound..<endRange.lowerBound])
-}
-
-// ── msgpack encoder helpers (mirror rmpv output the server emits) ───────────
-
-func mpFixArray(_ count: Int) -> Data {
-    precondition(count <= 15)
-    return Data([0x90 | UInt8(count)])
-}
-
-func mpArray16(_ count: Int) -> Data {
-    var d = Data([0xdc])
-    let n = UInt16(count)
-    d.append(UInt8(n >> 8))
-    d.append(UInt8(n & 0xff))
-    return d
-}
-
-func mpArray32(_ count: Int) -> Data {
-    var d = Data([0xdd])
-    let n = UInt32(count)
-    d.append(UInt8((n >> 24) & 0xff))
-    d.append(UInt8((n >> 16) & 0xff))
-    d.append(UInt8((n >>  8) & 0xff))
-    d.append(UInt8( n        & 0xff))
-    return d
-}
-
-func mpBin8(_ bytes: Data) -> Data {
-    precondition(bytes.count <= 0xff)
-    var d = Data([0xc4, UInt8(bytes.count)])
-    d.append(bytes)
-    return d
-}
-
-func mpBin16(_ bytes: Data) -> Data {
-    precondition(bytes.count <= 0xffff)
-    var d = Data([0xc5])
-    let n = UInt16(bytes.count)
-    d.append(UInt8(n >> 8))
-    d.append(UInt8(n & 0xff))
-    d.append(bytes)
-    return d
-}
-
-func mpBin32(_ bytes: Data) -> Data {
-    var d = Data([0xc6])
-    let n = UInt32(bytes.count)
-    d.append(UInt8((n >> 24) & 0xff))
-    d.append(UInt8((n >> 16) & 0xff))
-    d.append(UInt8((n >>  8) & 0xff))
-    d.append(UInt8( n        & 0xff))
-    d.append(bytes)
-    return d
-}
-
-func mpBool(_ b: Bool) -> Data { Data([b ? 0xc3 : 0xc2]) }
-
-func encodePullEnvelope(pairs: [(Data, Data)],
-                        morePending: Bool,
-                        outerTag: (Int) -> Data = mpFixArray,
-                        binTag: (Data) -> Data = mpBin8) -> Data {
-    var out = outerTag(2)
-    out.append(outerTag(pairs.count))
-    for (ch, blob) in pairs {
-        out.append(mpFixArray(2))
-        out.append(binTag(ch))
-        out.append(binTag(blob))
-    }
-    out.append(mpBool(morePending))
-    return out
-}
-
-// ── Decoder under test (mirror of RfedChannelClient.decodePullResponse) ─────
-//
-// IMPORTANT: keep this byte-for-byte equivalent to the production decoder.
-// If you change one, change both.
-
-func decodePullResponse(_ data: Data) -> (pairs: [(Data, Data)], morePending: Bool)? {
-    func available(_ d: Data, from idx: Data.Index, n: Int) -> Range<Data.Index>? {
-        guard n >= 0,
-              let end = d.index(idx, offsetBy: n, limitedBy: d.endIndex)
-        else { return nil }
-        return idx..<end
-    }
-    func readBin(_ d: Data, _ idx: inout Data.Index) -> Data? {
-        guard idx < d.endIndex else { return nil }
-        let tag = d[idx]
-        idx = d.index(after: idx)
-        let len: Int
-        switch tag {
-        case 0xc4:
-            guard let r = available(d, from: idx, n: 1) else { return nil }
-            len = Int(d[r.lowerBound])
-            idx = r.upperBound
-        case 0xc5:
-            guard let r = available(d, from: idx, n: 2) else { return nil }
-            len = (Int(d[r.lowerBound]) << 8) | Int(d[d.index(after: r.lowerBound)])
-            idx = r.upperBound
-        case 0xc6:
-            guard let r = available(d, from: idx, n: 4) else { return nil }
-            len = (Int(d[r.lowerBound]) << 24)
-                | (Int(d[d.index(r.lowerBound, offsetBy: 1)]) << 16)
-                | (Int(d[d.index(r.lowerBound, offsetBy: 2)]) << 8)
-                |  Int(d[d.index(r.lowerBound, offsetBy: 3)])
-            idx = r.upperBound
-        default: return nil
-        }
-        guard let body = available(d, from: idx, n: len) else { return nil }
-        idx = body.upperBound
-        return Data(d[body])
-    }
-    func readArrayCount(_ d: Data, _ idx: inout Data.Index) -> Int? {
-        guard idx < d.endIndex else { return nil }
-        let tag = d[idx]
-        idx = d.index(after: idx)
-        if tag & 0xf0 == 0x90 { return Int(tag & 0x0f) }
-        if tag == 0xdc {
-            guard let r = available(d, from: idx, n: 2) else { return nil }
-            let n = (Int(d[r.lowerBound]) << 8) | Int(d[d.index(after: r.lowerBound)])
-            idx = r.upperBound
-            return n
-        }
-        if tag == 0xdd {
-            guard let r = available(d, from: idx, n: 4) else { return nil }
-            let n = (Int(d[r.lowerBound]) << 24)
-                  | (Int(d[d.index(r.lowerBound, offsetBy: 1)]) << 16)
-                  | (Int(d[d.index(r.lowerBound, offsetBy: 2)]) << 8)
-                  |  Int(d[d.index(r.lowerBound, offsetBy: 3)])
-            idx = r.upperBound
-            return n
-        }
-        return nil
-    }
-
-    var i = data.startIndex
-    guard let outerCount = readArrayCount(data, &i), outerCount == 2 else { return nil }
-    guard let pairsCount = readArrayCount(data, &i) else { return nil }
-    var pairs: [(Data, Data)] = []
-    pairs.reserveCapacity(pairsCount)
-    for _ in 0..<pairsCount {
-        guard let innerCount = readArrayCount(data, &i), innerCount == 2 else { return nil }
-        guard let channelHash = readBin(data, &i),
-              let blob = readBin(data, &i) else { return nil }
-        pairs.append((channelHash, blob))
-    }
-    guard i < data.endIndex else { return nil }
-    let boolTag = data[i]
-    i = data.index(after: i)
-    let morePending: Bool
-    switch boolTag {
-    case 0xc2: morePending = false
-    case 0xc3: morePending = true
-    default:   return nil
-    }
-    return (pairs, morePending)
-}
-
-// ── PULL decoder tests ──────────────────────────────────────────────────────
-
-func testEmptyEnvelope() {
-    let d = encodePullEnvelope(pairs: [], morePending: false)
-    guard let (pairs, more) = decodePullResponse(d) else {
-        check(false, "empty envelope decodes")
-        return
-    }
-    check(pairs.isEmpty, "empty envelope: 0 pairs")
-    check(more == false, "empty envelope: more_pending=false")
-}
-
-func testTwoPairsMoreTrue() {
-    let ch1 = Data(repeating: 0x11, count: 16)
-    let ch2 = Data(repeating: 0x22, count: 16)
-    let blob1 = Data("hello".utf8)
-    let blob2 = Data("world".utf8)
-    let d = encodePullEnvelope(pairs: [(ch1, blob1), (ch2, blob2)], morePending: true)
-    guard let (pairs, more) = decodePullResponse(d) else {
-        check(false, "two-pair envelope decodes")
-        return
-    }
-    check(pairs.count == 2, "two pairs returned")
-    check(pairs[0].0 == ch1 && pairs[0].1 == blob1, "first pair preserved")
-    check(pairs[1].0 == ch2 && pairs[1].1 == blob2, "second pair preserved")
-    check(more == true, "more_pending=true survives the wire")
-}
-
-func testBin16Blob() {
-    // Force bin16 path with a >255-byte blob.
-    let ch = Data(repeating: 0xAA, count: 16)
-    let blob = Data(repeating: 0x5A, count: 300)
-    let d = encodePullEnvelope(pairs: [(ch, blob)], morePending: false, binTag: mpBin16)
-    guard let (pairs, _) = decodePullResponse(d) else {
-        check(false, "bin16 envelope decodes")
-        return
-    }
-    check(pairs.count == 1 && pairs[0].1.count == 300, "bin16: 300-byte blob preserved")
-}
-
-func testBin32Blob() {
-    // Smaller payload but explicitly tagged bin32 — guards the bin32 branch.
-    let ch = Data(repeating: 0xCC, count: 16)
-    let blob = Data(repeating: 0xDE, count: 4)
-    let d = encodePullEnvelope(pairs: [(ch, blob)], morePending: false, binTag: mpBin32)
-    guard let (pairs, _) = decodePullResponse(d) else {
-        check(false, "bin32 envelope decodes")
-        return
-    }
-    check(pairs.count == 1 && pairs[0].1 == blob, "bin32 blob round-trips")
-}
-
-func testArray16Outer() {
-    // Force array16 outer + array16 inner pairs list with a 1-pair payload.
-    let ch = Data(repeating: 0xEE, count: 16)
-    let blob = Data("ok".utf8)
-    let d = encodePullEnvelope(pairs: [(ch, blob)], morePending: false, outerTag: mpArray16)
-    guard let (pairs, more) = decodePullResponse(d) else {
-        check(false, "array16 envelope decodes")
-        return
-    }
-    check(pairs.count == 1 && more == false, "array16 envelope decoded with one pair")
-}
-
-func testArray32Outer() {
-    let ch = Data(repeating: 0xEF, count: 16)
-    let blob = Data("ok32".utf8)
-    let d = encodePullEnvelope(pairs: [(ch, blob)], morePending: true, outerTag: mpArray32)
-    guard let (pairs, more) = decodePullResponse(d) else {
-        check(false, "array32 envelope decodes")
-        return
-    }
-    check(pairs.count == 1 && more == true, "array32 envelope decoded with one pair")
-}
-
-func testTruncatedBufferRejected() {
-    // The historical bug: `limitedBy: endIndex` compared with `!= endIndex`
-    // instead of `!= nil`, so a request to read past the buffer succeeded.
-    // After the fix, ANY truncated suffix MUST yield nil.
-    let ch = Data(repeating: 0x11, count: 16)
-    let blob = Data("payload".utf8)
-    let full = encodePullEnvelope(pairs: [(ch, blob)], morePending: true)
-    var anyOob = false
-    var firstFailure = -1
-    for cut in 1..<full.count {
-        let truncated = full.prefix(cut)
-        if decodePullResponse(Data(truncated)) != nil {
-            anyOob = true
-            firstFailure = cut
-            break
-        }
-    }
-    check(!anyOob,
-          "all truncated prefixes rejected",
-          anyOob ? "decoder accepted prefix of length \(firstFailure) (out-of-bounds read)" : "")
-}
-
-func testMissingTrailingBoolRejected() {
-    // Build a PULL envelope but omit the trailing bool.
-    var d = mpFixArray(2)
-    d.append(mpFixArray(0))
-    check(decodePullResponse(d) == nil, "envelope missing trailing bool MUST decode to nil")
-}
-
-func testWrongOuterArityRejected() {
-    // 3-element outer envelope — should not be silently accepted.
-    var d = mpFixArray(3)
-    d.append(mpFixArray(0))
-    d.append(mpBool(false))
-    d.append(mpBool(true))
-    check(decodePullResponse(d) == nil, "non-2-element outer MUST decode to nil")
 }
 
 // ── Reachability generation + refcounted monitor (mirror RfedChannelClient logic) ──
@@ -671,10 +383,6 @@ func testChannelPullSourceUsesSplitDestinationAndAddressedPayload() {
             "the answer is read as a page, whose `more` says whether to offer another"
         )
         check(
-            !fragment.contains("decodePullResponse(") && source.contains("nonisolated static func decodePullResponse(_ data: Data)"),
-            "the pull no longer decodes the old envelope; the mirrored decoder is still in RfedChannelClient.swift (remove items 1-3 with it)"
-        )
-        check(
             !fragment.contains("aspects: [\"delivery\"]"),
             "channel pull no longer targets the legacy delivery destination"
         )
@@ -839,17 +547,6 @@ func testIncomingVerifiedChannelMessageShowsDelivered() {
 }
 
 // ── Run all ─────────────────────────────────────────────────────────────────
-
-print("─── PULL decoder tests ─────────────────────────────")
-testEmptyEnvelope()
-testTwoPairsMoreTrue()
-testBin16Blob()
-testBin32Blob()
-testArray16Outer()
-testArray32Outer()
-testTruncatedBufferRejected()
-testMissingTrailingBoolRejected()
-testWrongOuterArityRejected()
 
 print("─── Reachability-generation + refcount tests ───────")
 testGenerationStartsAtZero()

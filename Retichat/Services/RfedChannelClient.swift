@@ -22,22 +22,19 @@
 //  Reticulum's known-destinations cache. If you can't prove who the message
 //  is from, `signatureValidated == false` and the message is rejected.
 //
-//  Architecture:
-//    SEND   → AppLinks DATA send on legacy rfed.channel compatibility dest
-//             payload: lxmf_data [| pow_stamp(32)]
-//             (lxmf_data already begins with the channel_hash; no extra
-//              channel_hash prefix is added — the legacy
-//              [channel_hash | inner_blob | stamp] layout is byte-equivalent.)
-//    SUB    → AppLinks request /rfed/subscribe on legacy rfed.channel, payload: msgpack bin(16)
-//    UNSUB  → AppLinks request /rfed/unsubscribe on legacy rfed.channel, payload: msgpack bin(16)
-//    RECV   → live DATA over persistent rfed.channel.stream. Server hands us
-//             [channel_hash(16) | inner_blob] — concatenate them and feed
-//             the result to channelLxmUnpack as a complete lxmf_data.
-//    PULL   → AppLinks request /rfed/pull on rfed.channel.pull,
-//             payload: msgpack bin(16) channel_hash,
-//             response: [ [[bin16, blob], ...], bool more_pending ]
-//             (legacy rfed.delivery /rfed/pull remains server-side for
-//              compatibility with older clients.)
+//  Architecture (RFed-spec-next RFed.md §3, §4): every request goes on the
+//  rfed.link of the channel's node (RfedLink), answered [true, ...] or
+//  [false, reason].
+//    SEND   → /channel/publish [channel, post, stamp]: lxmf_data's first 16
+//             bytes (the channel_hash) are the channel, the rest the post,
+//             and the stamp is made at the node's cost.
+//    SUB    → /channel/subscribe with the channel and its wake flag
+//    UNSUB  → /channel/unsubscribe with the channel
+//    RECV   → the push /channel/delivery [channel, post]: concatenate
+//             channel_hash(16) | post and feed the result to
+//             channelLxmUnpack as a complete lxmf_data.
+//    PULL   → /channel/pull with the channel, answered by a page
+//             [true, [post, ...], more]; each post is read as RECV's.
 //  ============================================================================
 //
 
@@ -79,14 +76,14 @@ final class RfedChannelClient: ObservableObject {
     @Published var rfedNodeStatus: NodeStatus = .unknown
 
     /// Whether the requested channel *might* still have pending deferred blobs.
-    /// Keyed by channel hash hex because `rfed.channel.pull` is channel-scoped.
+    /// Keyed by channel hash hex because `/channel/pull` is channel-scoped.
     /// `nil` (or `true`) means "user may try a PULL"; `false` means the last
     /// addressed PULL returned `more_pending=false` so the UI hides the page-load
     /// action until something happens to suggest more blobs may have arrived
     /// (channel re-open, app foreground, etc.).
     @Published var canPullMore: [String: Bool] = [:]
 
-    /// True while a `/rfed/pull` request is in flight for the given channel.
+    /// True while a `/channel/pull` request is in flight for the given channel.
     /// UI uses this to disable the page-load button to prevent double taps.
     @Published var pullInFlight: [String: Bool] = [:]
 
@@ -109,12 +106,9 @@ final class RfedChannelClient: ObservableObject {
     /// The distro this device holds, watched so posts it made before this
     /// device held it become the user's own (claimDistroPosts).
     private var heldDistroWatch: AnyCancellable?
-    private var trackedChannelStreamNodes: Set<String> = []
     private var didInstallRfedLinkHandlers = false
     /// Runtime-only set of channel hashes whose conversation view has been
-    /// opened in this app process. `rfed.channel.stream` filters are derived
-    /// from this set so the persistent link only streams channels the user has
-    /// actually opened, while keeping them live until process teardown.
+    /// opened in this app process.
     private var openedChannelStreamHashes: Set<String> = []
 
     private var didLoadPersistedState = false
@@ -196,7 +190,7 @@ final class RfedChannelClient: ObservableObject {
         if !didStartNetworkFlows {
             didStartNetworkFlows = true
 
-            // Drive re-subscribe from rfed.channel reachability instead of
+            // Drive re-subscribe from rfed.link reachability instead of
             // routing RFed through the direct-chat AppLinks mechanism.
             // NEVER REMOVE EVER — see DESIGN_PRINCIPLES.md §1
             scheduleResubscribeOnRfedChannelActive()
@@ -240,28 +234,7 @@ final class RfedChannelClient: ObservableObject {
         liveChannel(channelHashHex: channelHashHex) != nil
     }
 
-    /// Pull the channels with push on, the ones RFed wakes this device for
-    /// (RfedNotifyRegistrar), up to `pushPullPages` pages each, in one run on
-    /// their links: the last step of RfedCollect, over a slow route, where
-    /// the other channels wait until they are opened (Android
-    /// RfedChannelClient.pullPushChannels).
-    func pullPushChannels() async {
-        let push = Set(UserPreferences.shared.channelPushEnabled.map(Self.normalizedHex))
-        let pulling = channels.filter { $0.isSubscribed && push.contains(Self.normalizedHex($0.id)) }
-        guard !pulling.isEmpty else { return }
-        print("[RfedChannel] PULL of the channels with push on: \(pulling.count)")
-        await RfedLink.shared.holding(nodeHexes: pulling.map(\.rfedNodeHash)) {
-            for channel in pulling where pullInFlight[Self.normalizedHex(channel.id)] != true {
-                var pages = 0
-                while await pullDeferred(channel: channel) {
-                    pages += 1
-                    if pages >= Self.pushPullPages { break }
-                }
-            }
-        }
-    }
-
-    /// Pages `pullPushChannels` pulls per channel at most (Android
+    /// Pages `pullListed` pulls per channel at most (Android
     /// ACTIVE_EDGE_PULL_PAGES).
     private static let pushPullPages = 8
 
@@ -1356,9 +1329,8 @@ final class RfedChannelClient: ObservableObject {
     // from the server's `more_pending` flag so the UI knows whether to
     // keep offering the action.
     //
-    // Server wire format: msgpack 2-fixarray
-    //     [ Array([ [bin(16) channel_hash, bin(*) blob], ... ]),
-    //       Bool more_pending ]
+    // RFed-spec-next RFed.md §4.4: `/channel/pull` is answered by a page,
+    //     [true, [post, ...], more]
     //
     // Returns `true` if the server reports more entries remain, `false`
     // otherwise (or on error — caller can retry the next page-load).
@@ -1418,7 +1390,7 @@ final class RfedChannelClient: ObservableObject {
 
     // MARK: - Live channel stream receive
 
-    /// A `/delivery` push on rfed.link, on its link worker thread, which waits
+    /// A `/channel/delivery` push on rfed.link, on its link worker thread, which waits
     /// for the answer: true when this device now holds the post (stored, or
     /// held already), false when it was dropped (RFed-spec Link.md "The
     /// response is the delivery proof").
@@ -1760,12 +1732,11 @@ final class RfedChannelClient: ObservableObject {
         guard identityHandle != 0 else { return }
         let nodes = Set(channels.filter { $0.isSubscribed }.map { Self.normalizedHex($0.rfedNodeHash) })
         for node in nodes where !RfedLink.shared.holdsNoLink(nodeHex: node) {
-            trackedChannelStreamNodes.insert(node)
             RfedLink.shared.ensure(nodeHex: node)
         }
     }
 
-    /// Take channel pushes on rfed.link (`/delivery`) and bind each fresh
+    /// Take channel pushes on rfed.link (`/channel/delivery`) and bind each fresh
     /// link for them. Once per process: the client outlives the stack.
     private func installRfedLinkHandlers() {
         guard !didInstallRfedLinkHandlers else { return }
@@ -2069,122 +2040,6 @@ final class RfedChannelClient: ObservableObject {
         }
         out.append(data)
         return out
-    }
-
-    /// Encode msgpack fixarray-3 [bin(value), bin(pubkey), bin(sig)].
-    /// Used for all rfed requests that require proof of identity ownership.
-    nonisolated static func msgpackSigned(value: Data, pubkey: Data, sig: Data) -> Data {
-        var out = Data([0x93])   // fixarray of 3
-        out.append(msgpackBin(value))
-        out.append(msgpackBin(pubkey))
-        out.append(msgpackBin(sig))
-        return out
-    }
-
-    /// The `/channel/stream/open` payload for a node announcing
-    /// `nodeProtocolVersion`: `signed`, the three-element `[value, pubkey,
-    /// signature]`, and to a node of version 2 or later a fourth element, 2 —
-    /// this client handles the channel push `/channel/delivery`
-    /// (RFed-spec/Link.md). Never to an older node, which refuses a signed
-    /// payload of four elements; it pushes the deprecated `/delivery`.
-    nonisolated static func decodePullResponse(_ data: Data) -> (pairs: [(Data, Data)], morePending: Bool)? {
-        // Fixed-length read helpers.  `available(_:from:n:)` returns the slice
-        // start..<start+n only if all `n` bytes lie within `data`; otherwise
-        // nil.  This avoids the previous `limitedBy: endIndex` confusion where
-        // the result was compared against `endIndex` instead of `nil`.
-        func available(_ d: Data, from idx: Data.Index, n: Int) -> Range<Data.Index>? {
-            guard n >= 0,
-                  let end = d.index(idx, offsetBy: n, limitedBy: d.endIndex)
-            else { return nil }
-            return idx..<end
-        }
-
-        func readBin(_ d: Data, _ idx: inout Data.Index) -> Data? {
-            guard idx < d.endIndex else { return nil }
-            let tag = d[idx]
-            idx = d.index(after: idx)
-            let len: Int
-            switch tag {
-            case 0xc4:                                  // bin8
-                guard let r = available(d, from: idx, n: 1) else { return nil }
-                len = Int(d[r.lowerBound])
-                idx = r.upperBound
-            case 0xc5:                                  // bin16
-                guard let r = available(d, from: idx, n: 2) else { return nil }
-                len = (Int(d[r.lowerBound]) << 8) | Int(d[d.index(after: r.lowerBound)])
-                idx = r.upperBound
-            case 0xc6:                                  // bin32
-                guard let r = available(d, from: idx, n: 4) else { return nil }
-                len = (Int(d[r.lowerBound]) << 24)
-                    | (Int(d[d.index(r.lowerBound, offsetBy: 1)]) << 16)
-                    | (Int(d[d.index(r.lowerBound, offsetBy: 2)]) << 8)
-                    |  Int(d[d.index(r.lowerBound, offsetBy: 3)])
-                idx = r.upperBound
-            default: return nil
-            }
-            guard let body = available(d, from: idx, n: len) else { return nil }
-            idx = body.upperBound
-            return Data(d[body])
-        }
-
-        /// Read a msgpack array header at `idx` and return its element count.
-        func readArrayCount(_ d: Data, _ idx: inout Data.Index) -> Int? {
-            guard idx < d.endIndex else { return nil }
-            let tag = d[idx]
-            idx = d.index(after: idx)
-            if tag & 0xf0 == 0x90 {                     // fixarray
-                return Int(tag & 0x0f)
-            } else if tag == 0xdc {                     // array16
-                guard let r = available(d, from: idx, n: 2) else { return nil }
-                let n = (Int(d[r.lowerBound]) << 8) | Int(d[d.index(after: r.lowerBound)])
-                idx = r.upperBound
-                return n
-            } else if tag == 0xdd {                     // array32
-                guard let r = available(d, from: idx, n: 4) else { return nil }
-                let n = (Int(d[r.lowerBound]) << 24)
-                      | (Int(d[d.index(r.lowerBound, offsetBy: 1)]) << 16)
-                      | (Int(d[d.index(r.lowerBound, offsetBy: 2)]) << 8)
-                      |  Int(d[d.index(r.lowerBound, offsetBy: 3)])
-                idx = r.upperBound
-                return n
-            }
-            return nil
-        }
-
-        var i = data.startIndex
-
-        // Outer envelope: 2-element array [pairs, more_pending].
-        guard let outerCount = readArrayCount(data, &i), outerCount == 2 else {
-            return nil
-        }
-
-        // Inner array of [channel_hash, blob] pairs.
-        guard let pairsCount = readArrayCount(data, &i) else { return nil }
-
-        var pairs: [(Data, Data)] = []
-        pairs.reserveCapacity(pairsCount)
-        for _ in 0..<pairsCount {
-            // Each element is a 2-element fixarray.
-            guard let innerCount = readArrayCount(data, &i), innerCount == 2 else {
-                return nil
-            }
-            guard let channelHash = readBin(data, &i),
-                  let blob = readBin(data, &i) else { return nil }
-            pairs.append((channelHash, blob))
-        }
-
-        // Trailing bool: msgpack `false` = 0xc2, `true` = 0xc3.
-        guard i < data.endIndex else { return nil }
-        let boolTag = data[i]
-        i = data.index(after: i)
-        let morePending: Bool
-        switch boolTag {
-        case 0xc2: morePending = false
-        case 0xc3: morePending = true
-        default:   return nil
-        }
-
-        return (pairs, morePending)
     }
 }
 

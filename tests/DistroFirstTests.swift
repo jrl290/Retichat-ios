@@ -20,17 +20,12 @@
 // sent. One run at a time on a node; a hello accepted during a run (a
 // restarted stack's) is run after it. The wiring below pins that run.
 //
-// DistroFirst and DistroCodec.notAYes run for real. Since 6f0ebd3 nothing
-// calls DistroFirst.thenResubscribe (the gate the start's re-subscription
-// waited on) or DistroCodec.notAYes (RfedProtocol.read says a missing answer
-// as "no answer" now): their tests stay only while the helpers do. The wiring
-// needs SwiftData, the FFI and the stack, so it is pinned on the source, as the
-// other wiring tests here do.
+// The wiring needs SwiftData, the FFI and the stack, so it is pinned on the
+// source, as the other wiring tests here do.
 //
 // Run from the workspace root with:
 //
 //   swiftc -parse-as-library -o /private/tmp/claude-501/distro-first \
-//     Retichat-ios/Retichat/Services/DistroCodec.swift \
 //     Retichat-ios/tests/DistroFirstTests.swift && \
 //     /private/tmp/claude-501/distro-first
 
@@ -66,112 +61,10 @@ func before(_ text: String, _ a: String, _ b: String) -> Bool {
     return ra.lowerBound < rb.lowerBound
 }
 
-/// A device with persisted channels; RFed's queue holds a sibling's leave of #b.
-@MainActor
-final class Device {
-    var channels: [String]
-    var wire: [String] = []
-    var said: [(String, Bool)] = []
-
-    init(_ channels: [String]) { self.channels = channels }
-
-    func pullApplyingLeaveOfB() async -> DistroFirst.PullOutcome {
-        wire.append("/rfed/pull")
-        if let i = channels.firstIndex(of: "b") {
-            channels.remove(at: i)
-            wire.append("/rfed/unsubscribe #b")
-        }
-        return .init(blobs: 1, unfinished: nil, morePending: false)
-    }
-
-    @discardableResult
-    func start(hasDistro: Bool, stopped: () -> Bool = { false }, pull: () async -> DistroFirst.PullOutcome) async -> Bool {
-        await DistroFirst.thenResubscribe(hasDistro: hasDistro, pull: pull, stopped: stopped,
-                                          say: { line, warning in self.said.append((line, warning)) }) {
-            for c in self.channels { self.wire.append("/rfed/subscribe #\(c)") }
-        }
-    }
-}
-
-let later = "a sibling's leave still queued at RFed, if any, is applied when a later pull brings it"
-
 @main
 enum DistroFirstTests {
     @MainActor
     static func main() async {
-        // The order: the leave the pull applies, then the channels that are left.
-        do {
-            let d = Device(["a", "b"])
-            await d.start(hasDistro: true) { await d.pullApplyingLeaveOfB() }
-            check(d.wire == ["/rfed/pull", "/rfed/unsubscribe #b", "/rfed/subscribe #a"],
-                  "the leave is applied before any channel is subscribed again, and the left one is not: \(d.wire)")
-            check(d.said.count == 1 && d.said[0].0 == "Distro queue pulled and applied first (1 blob(s)): persisted channels may be re-subscribed now"
-                  && d.said[0].1 == false, "the applied pull is said: \(d.said)")
-        }
-        // No distro: at once, no pull.
-        do {
-            let d = Device(["a", "b"])
-            var pulled = false
-            await d.start(hasDistro: false) { pulled = true; return .init(blobs: 0, unfinished: nil, morePending: false) }
-            check(!pulled && d.wire == ["/rfed/subscribe #a", "/rfed/subscribe #b"] && d.said.isEmpty, "no distro: no pull, no wait")
-        }
-        // No answer (no interface): the outcome is known, the channels go, and it is said.
-        do {
-            let d = Device(["a"])
-            await d.start(hasDistro: true) {
-                .init(blobs: 0, unfinished: "no answer from RFed (no link inside 5 s, or the request went unanswered)", morePending: false)
-            }
-            check(d.wire == ["/rfed/subscribe #a"], "a pull with no answer still lets the re-subscription go")
-            check(d.said.count == 1 && d.said[0].1 && d.said[0].0 ==
-                  "Distro pull before re-subscribing stopped after 0 blob(s): no answer from RFed (no link inside 5 s, or the request went unanswered); "
-                  + "persisted channels may be re-subscribed now; \(later)", "said, as a warning: \(d.said)")
-        }
-        // A forget or an adopt under it (the stack still running): cancelled, and the
-        // re-subscription still is not dropped silently.
-        do {
-            let d = Device(["a"])
-            await d.start(hasDistro: true) {
-                .init(blobs: 2, unfinished: "cancelled: the stack stopped or the distro changed while round 1 waited for RFed", morePending: false)
-            }
-            check(d.wire == ["/rfed/subscribe #a"], "a pull a distro change cancelled still lets the re-subscription go")
-            check(d.said.first?.0.hasPrefix("Distro pull before re-subscribing stopped after 2 blob(s): cancelled: the stack stopped") == true,
-                  "said as cancelled, never failed")
-        }
-        // The stack stopped under it (Settings → Apply), review of 67b8a38: this start ends and
-        // subscribes nothing on the restarted stack; that stack's start pulls first, then subscribes.
-        do {
-            var stops: UInt64 = 0
-            let d = Device(["a", "b"])
-            let first = stops
-            let went = await d.start(hasDistro: true, stopped: { stops != first }) {
-                stops += 1 // onStackStopped; the round then comes back cancelled
-                return .init(blobs: 0, unfinished: "cancelled: the stack stopped or the distro changed while round 1 waited for RFed", morePending: false)
-            }
-            check(!went && d.wire.isEmpty, "a start whose stack stopped under its pull subscribes nothing: \(d.wire)")
-            check(d.said.count == 1 && d.said[0].1 == false && d.said[0].0 ==
-                  "Distro pull before re-subscribing ended with the stack stopped under it after 0 blob(s): "
-                  + "this start re-subscribes nothing; the restarted stack's start runs its own distro pull before its re-subscription",
-                  "said: \(d.said)")
-            let second = stops
-            let again = await d.start(hasDistro: true, stopped: { stops != second }) { await d.pullApplyingLeaveOfB() }
-            check(again && d.wire == ["/rfed/pull", "/rfed/unsubscribe #b", "/rfed/subscribe #a"],
-                  "the restarted stack's start applies the leave, then subscribes the rest: \(d.wire)")
-        }
-        // The round cap.
-        do {
-            let s = DistroFirst.said(.init(blobs: 24, unfinished: nil, morePending: true))
-            check(s.warning && s.line == "Distro pull before re-subscribing applied 24 blob(s) and stopped at its round cap with more pending: "
-                  + "persisted channels may be re-subscribed now; the rest is applied when a later pull brings it", "the round cap is said")
-        }
-
-        // No answer is never a refusal (the truth rule).
-        check(DistroCodec.notAYes("pre-signed announce", nil) == "RFed did not answer the pre-signed announce", "no answer")
-        check(DistroCodec.notAYes("pre-signed announce", Data([0xC2])) == "RFed refused the pre-signed announce (it answered false)", "false")
-        check(DistroCodec.notAYes("pre-signed announce", Data([0xC0])) == "RFed refused the pre-signed announce (it answered nil)", "nil")
-        check(DistroCodec.notAYes("pre-signed announce", Data([0x91, 0xC2])) == "RFed refused the pre-signed announce (it answered 2 byte(s): 91c2)", "other")
-        check(DistroCodec.describeAnswer(Data(0..<17)) == "17 byte(s): 000102030405060708090a0b0c0d0e0f…", "long answers are cut")
-        check(DistroCodec.notAYes("registration", nil) == "RFed did not answer the registration", "registration")
-
         // The wiring: the hello's run, the Distro first (6f0ebd3).
         let hello = read("Retichat/Services/RfedHello.swift")
         let run = body(hello, "private func run(node: String, hello: [String: Any]) async {", "    /// The differences between")
@@ -228,12 +121,8 @@ enum DistroFirstTests {
         let handlers = body(channel, "private func installRfedLinkHandlers() {", "private func loadPersistedMessages()")
         check(handlers.contains("self?.releaseQueuedPosts()") && !handlers.contains("resubscribe"),
               "the channel-queue binder releases the queued posts; nothing is re-subscribed on an ACTIVE edge")
-        check(!channel.contains("DistroFirst.thenResubscribe(") && !channel.contains("pullForStart()"),
-              "no start gate: the hello's run orders it")
 
         let distro = read("Retichat/Services/RfedDistroClient.swift")
-        let stopped = body(distro, "func onStackStopped() {", "// MARK: - Registration")
-        check(before(stopped, "stackStops &+= 1", "epoch &+= 1"), "the stack's stop is counted first")
         // What the NSE pulled is handed to the blob queue at the stack's start,
         // before any hello can come, so the run's barrier covers it too.
         let repo = read("Retichat/Services/ChatRepository.swift")
@@ -292,8 +181,6 @@ enum DistroFirstTests {
         check(run.contains("let slow = RfedLink.shared.holdsNoLink(nodeHex: node)")
               && run.contains("guard !slow || UserPreferences.shared.isChannelPushEnabled(channel) else { continue }"),
               "over a slow route the run pulls only the channels with push on")
-        check(!channel.contains("waitForRfedReachable(") && !channel.contains("rfedRouteIsSlow()"),
-              "the start waits for RFed no more")
 
         print("\(checks) checks, \(failures.count) failed")
         if !failures.isEmpty { exit(1) }

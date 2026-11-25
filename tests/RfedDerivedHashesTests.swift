@@ -1,6 +1,6 @@
 // RfedDerivedHashesTests.swift
 //
-// The rfed.notify and lxmf.propagation hashes follow the RFed node in use.
+// The lxmf.propagation hash follows the RFed node in use.
 // Until 2026-09-24 Settings saved copies derived from the node and those
 // copies won: a node changed any other way left propagated sends going to
 // the old node's lxmf.propagation (the simulator, switched back from
@@ -76,14 +76,10 @@ enum RfedDerivedHashesTests {
         prefs.rfedNodeIdentityHash = stagingNode
         check(prefs.effectiveLxmfPropagationHash == stagingPropagation,
               "propagation follows a node set any way", prefs.effectiveLxmfPropagationHash)
-        let stagingNotify = prefs.effectiveRfedNotifyHash
-        check(stagingNotify.count == 32, "notify is derived from the node")
 
         prefs.rfedNodeIdentityHash = ""
         check(prefs.effectiveLxmfPropagationHash == defaultPropagation,
               "and back to the default node's when it is cleared", prefs.effectiveLxmfPropagationHash)
-        check(prefs.effectiveRfedNotifyHash != stagingNotify,
-              "notify follows the node back too")
 
         prefs.rfedLxmfPropOverride = "  AABBCCDDEEFF00112233445566778899 "
         check(prefs.effectiveLxmfPropagationHash == "aabbccddeeff00112233445566778899",

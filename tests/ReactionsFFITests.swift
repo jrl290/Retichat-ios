@@ -39,7 +39,6 @@
 //     Retichat-ios/Retichat/Services/DeliveryPolicy.swift \
 //     Retichat-ios/Retichat/Services/GroupStatuses.swift \
 //     Retichat-ios/Retichat/Services/GroupEnvelopes.swift \
-//     Retichat-ios/Retichat/Services/MeshWake.swift \
 //     Retichat-ios/Retichat/Services/Reactions.swift \
 //     Retichat-ios/tests/ReactionsFFITests.swift \
 //     Retichat-ios/Frameworks/RetichatFFI.xcframework/ios-arm64_x86_64-maccatalyst/libretichat_ffi.a \
@@ -48,10 +47,8 @@
 //     -Xlinker -framework -Xlinker CoreFoundation -lc++ -lresolv -lz -lbz2 && \
 //   /private/tmp/claude-501/reactions-ffi
 //
-// MeshWake.swift is an input since RetichatBridge.swift posts MeshWake.received
-// (67eeff2, the mesh wake); the command lacked it from then on, so it did
-// not compile. The Catalyst slice of Frameworks/RetichatFFI.xcframework is
-// what build_rust.sh makes (Frameworks/ is not in git).
+// The Catalyst slice of Frameworks/RetichatFFI.xcframework is what
+// build_rust.sh makes (Frameworks/ is not in git).
 
 import Foundation
 

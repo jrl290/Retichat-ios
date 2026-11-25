@@ -226,9 +226,6 @@ final class ChatRepository: ObservableObject, MessageCallback, AnnounceCallback,
     /// outlive the process.
     private var announceGeneration: [String: Int] = [:]
 
-    /// Destination tracked for the live rfed.propagation.stream APP_LINK.
-    private var propagationStreamDest: Data?
-    private var propagationStreamNode: String?
     private var didInstallPropagationLinkHandlers = false
 
     /// Serial queue for all FFI calls into the Rust LXMF library.
@@ -648,8 +645,6 @@ final class ChatRepository: ObservableObject, MessageCallback, AnnounceCallback,
         earlyMessageStates.removeAll()
         completedHashes.removeAll()
         completedHashSet.removeAll()
-        propagationStreamDest = nil
-        propagationStreamNode = nil
         lastPollTime = .distantPast
         psyncNeededOnForeground = false
 
@@ -745,8 +740,8 @@ final class ChatRepository: ObservableObject, MessageCallback, AnnounceCallback,
     // MARK: - RFed APNs token registration
 
     /// Registers this device for push notifications:
-    /// 1. Sends APNs token to the apns_bridge via `apns.register` AppLinks DATA.
-    /// 2. Registers the relay hash with rfed via `rfed.notify` AppLinks DATA.
+    /// 1. Tells the old-version node once to forget it (RfedNotifyRegistrar).
+    /// 2. Registers the APNs token at the push bridge (ApnsTokenRegistrar).
     private func registerRfedNotify() {
         guard !ownHash.isEmpty, let client = lxmfClient else { return }
         // 1. The old-version node this device used, told once to forget it
@@ -953,14 +948,8 @@ final class ChatRepository: ObservableObject, MessageCallback, AnnounceCallback,
     private func configurePropagationStream() {
         guard lxmfClient != nil else { return }
         let identityHex = prefs.effectiveRfedNodeIdentityHash.lowercased()
-        guard !identityHex.isEmpty, let linkDest = RfedLink.destHash(nodeHex: identityHex) else {
-            propagationStreamDest = nil
-            propagationStreamNode = nil
-            return
-        }
+        guard !identityHex.isEmpty, RfedLink.destHash(nodeHex: identityHex) != nil else { return }
 
-        propagationStreamDest = linkDest
-        propagationStreamNode = identityHex
         installPropagationLinkHandlers()
 
         // Not opened just to be pushed to over a slow route (RfedLink.holdsNoLink).

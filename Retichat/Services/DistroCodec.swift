@@ -7,7 +7,7 @@
 //  for tests/DistroCodecTests.swift (DESIGN_PRINCIPLES.md §10).
 //
 //  Mirrors Android service/DistroCodec.kt; the web client's equivalents live
-//  in Retichat-js app.js (_parseDistroKey, _isAffirmative).
+//  in Retichat-js app.js (_parseDistroKey).
 //
 
 import Foundation
@@ -22,9 +22,6 @@ nonisolated enum DistroCodec {
     static let privateKeyScheme = "rfed-distro-private-key://"
     /// Still accepted on import so a key exported by an older build is not stranded.
     static let legacyScheme = "rfed-distro-id://"
-
-    /// msgpack `nil`: the `/rfed/pull` request body (SPEC §17.8).
-    static let msgpackNil = Data([0xC0])
 
     private static let privateKeyBytes = 64
 
@@ -48,50 +45,6 @@ nonisolated enum DistroCodec {
               let bytes = hexDecode(s), bytes.count == privateKeyBytes
         else { return nil }
         return bytes
-    }
-
-    /// RFed answers register/unregister/announce with msgpack `true` (0xC3),
-    /// or an array whose first element is `true`. Android DistroCodec.kt:44-55.
-    static func isAffirmative(_ resp: Data?) -> Bool {
-        guard let resp, let first = resp.first else { return false }
-        if first == 0xC3 { return true }
-        if (0x91...0x9F).contains(first) {
-            let second = resp.index(after: resp.startIndex)
-            return second < resp.endIndex && resp[second] == 0xC3
-        }
-        return false
-    }
-
-    /// RFed's answer that is not a yes, said as it happened (James's truth rule):
-    /// nil is no answer at all (the link did not come up inside its 5 s, or the
-    /// request got no response), never a refusal; an answer that is not a yes is
-    /// a refusal, said with what came back. Android DistroCodec.notAYes. Until
-    /// 2026-10-10 a device that got no answer printed "RFed refused the
-    /// pre-signed announce".
-    static func notAYes(_ request: String, _ resp: Data?) -> String {
-        guard let resp else { return "RFed did not answer the \(request)" }
-        return "RFed refused the \(request) (it answered \(describeAnswer(resp)))"
-    }
-
-    /// An answer for the log: RFed's refusals are msgpack `false` (destinations.rs
-    /// `fail`) or nil, said as such; anything else as its size and first bytes.
-    static func describeAnswer(_ resp: Data) -> String {
-        if resp.count == 1 {
-            if resp.first == 0xC2 { return "false" }
-            if resp.first == 0xC0 { return "nil" }
-        }
-        let head = resp.prefix(16).map { String(format: "%02x", $0) }.joined()
-        return "\(resp.count) byte(s): \(head)\(resp.count > 16 ? "…" : "")"
-    }
-
-    /// A `/rfed/pull` refusal is a single error byte, raw or as msgpack uint8
-    /// (`[0xCC, code]`). Anything else is a pull envelope (or garbage, which
-    /// the envelope decoder rejects).
-    static func pullErrorCode(_ resp: Data) -> UInt8? {
-        let bytes = [UInt8](resp)
-        if bytes.count == 1 { return bytes[0] }
-        if bytes.count == 2 && bytes[0] == 0xCC { return bytes[1] }
-        return nil
     }
 
     /// Idempotency key for one distro message. The same message arrives more
@@ -239,29 +192,6 @@ nonisolated enum DistroCodec {
     }
 }
 
-/// The app's start on a device that holds a distro: its queue first, then the
-/// persisted channels (DESIGN_PRINCIPLES §5, strict ordering; Android
-/// DistroFirst.kt, Retichat-js _distroFirst).
-///
-/// RFed holds the siblings' channel joins and leaves for this device (RFed SPEC
-/// §17.12; with the distro sync proof, §17.13, one no longer wakes it). Found on
-/// Android in private staging, 2026-10-10: the start re-subscribed a channel the
-/// distro had left on another device, the pull applied that leave 0.3 s later,
-/// and a post fanned out between the two reached the device. iOS had the same
-/// order: RfedChannelClient re-subscribed on rfed.channel reachability while
-/// RfedDistroClient pulled after its registration, the two unsynchronised.
-///
-/// The pull's outcome, whatever it is, is the event the re-subscription waits
-/// for: drained, stopped at its round cap, no answer, refused, malformed, a
-/// forget or an adopt under it. Each is said, and the re-subscription may run:
-/// no timer, never forever, never silent. No distro: re-subscribed at once.
-///
-/// One outcome ends the start instead: the stack stopped under its pull (a
-/// Settings restart, `stopped`). The restarted stack's start runs its own pull
-/// before its own re-subscription (RfedChannelClient.startEnded); this one
-/// re-subscribing on the new stack would race that pull and could subscribe a
-/// channel the distro left before the leave is applied (review of 67b8a38,
-/// 2026-10-10). It is said, and nothing is re-subscribed by it.
 @MainActor
 enum DistroFirst {
     /// How one distro pull ended (RfedDistroClient.pullOutcome).
@@ -272,45 +202,5 @@ enum DistroFirst {
         let unfinished: String?
         /// RFed still had more when the round cap stopped it.
         let morePending: Bool
-    }
-
-    /// Returns false when the start ended under its pull (the stack stopped)
-    /// and `resubscribe` was not run.
-    @discardableResult
-    static func thenResubscribe(hasDistro: Bool,
-                                pull: () async -> PullOutcome,
-                                stopped: () -> Bool,
-                                say: (_ line: String, _ warning: Bool) -> Void,
-                                resubscribe: () async -> Void) async -> Bool {
-        if hasDistro {
-            let o = await pull()
-            if stopped() {
-                say(superseded(o.blobs), false)
-                return false
-            }
-            let s = said(o)
-            say(s.line, s.warning)
-        }
-        await resubscribe()
-        return true
-    }
-
-    /// The stack stopped under the start's pull: this start ends, and re-subscribes nothing.
-    nonisolated static func superseded(_ blobs: Int) -> String {
-        "Distro pull before re-subscribing ended with the stack stopped under it after \(blobs) blob(s): "
-            + "this start re-subscribes nothing; the restarted stack's start runs its own distro pull before its re-subscription"
-    }
-
-    nonisolated static func said(_ o: PullOutcome) -> (line: String, warning: Bool) {
-        let later = "a sibling's leave still queued at RFed, if any, is applied when a later pull brings it"
-        if let why = o.unfinished {
-            return ("Distro pull before re-subscribing stopped after \(o.blobs) blob(s): \(why); "
-                    + "persisted channels may be re-subscribed now; \(later)", true)
-        }
-        if o.morePending {
-            return ("Distro pull before re-subscribing applied \(o.blobs) blob(s) and stopped at its round cap "
-                    + "with more pending: persisted channels may be re-subscribed now; the rest is applied when a later pull brings it", true)
-        }
-        return ("Distro queue pulled and applied first (\(o.blobs) blob(s)): persisted channels may be re-subscribed now", false)
     }
 }

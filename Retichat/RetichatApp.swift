@@ -236,8 +236,7 @@ class RetichatAppDelegate: NSObject, UIApplicationDelegate {
         if isActive {
             if repository.serviceRunning {
                 repository.pollPropagationNode(force: true)
-                // iOS has no rfed.delivery, so RFed's deferred distro queue
-                // drains only through /rfed/pull (Android WakeWorker.kt:78-81).
+                // RFed's deferred distro queue drains through /distro/pull.
                 // pull() coalesces and is a no-op without a distro. A cold
                 // start pulls after registering instead.
                 Task { await RfedDistroClient.shared.pull() }
@@ -407,8 +406,7 @@ struct RetichatApp: App {
                     // state rather than the previous background event.
                     repository.psyncNeededOnForeground = false
                     repository.pollPropagationNode(force: true)
-                    // iOS has no rfed.delivery, so RFed's deferred distro queue
-                    // drains only through /rfed/pull (Android WakeWorker.kt:78-81).
+                    // RFed's deferred distro queue drains through /distro/pull.
                     // pull() coalesces and is a no-op without a distro.
                     Task { await RfedDistroClient.shared.pull() }
                     // Re-establish path discovery for the active conversation (if any).
@@ -425,7 +423,7 @@ struct RetichatApp: App {
                 // re-establishment on every return to foreground.  The link will
                 // go STALE naturally after the keepalive timeout if the app stays
                 // backgrounded long enough, and the reconnect handler will
-                // re-establish it on the next rfed.channel announce.
+                // re-establish it on the next rfed.link announce.
                 // Request immediate background time (~30s) to flush outbound and poll.
                 appDelegate.beginBackgroundExecution(repository: repository)
             default:
@@ -441,8 +439,7 @@ struct RetichatApp: App {
 
         if repository.serviceRunning {
             repository.pollPropagationNode(force: true)
-            // Deferred distro blobs drain only by /rfed/pull on iOS (no
-            // rfed.delivery; Android WakeWorker.kt:78-81). No-op without a distro.
+            // Deferred distro blobs drain by /distro/pull. No-op without a distro.
             Task { await RfedDistroClient.shared.pull() }
         } else {
             repository.startService()

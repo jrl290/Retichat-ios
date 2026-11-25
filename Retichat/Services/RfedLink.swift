@@ -436,36 +436,6 @@ final class RfedLink {
     }
 }
 
-/// `HeldLinkOps` for a registration owed on rfed.link: the request on `path`
-/// is its delivery proof when the node answers `[true]` (§3.3). The link is
-/// shared, so it is never closed for one registration.
-@MainActor
-final class RfedLinkHeldOps: HeldLinkOps {
-    private let nodeHex: String
-    private let path: String
-    private let owner: String
-
-    init(nodeHex: String, path: String) {
-        self.nodeHex = RfedLink.normal(nodeHex)
-        self.path = path
-        self.owner = "held \(path)"
-    }
-
-    func status(_ destHash: Data) -> Int32 { RfedLink.shared.status(nodeHex: nodeHex) }
-    func openHeld(_ destHash: Data, app: String, aspects: [String]) { RfedLink.shared.ensure(nodeHex: nodeHex) }
-    func close(_ destHash: Data) {}
-    func setStatusHandler(_ destHash: Data, _ handler: @escaping (UInt8) -> Void) {
-        RfedLink.shared.setStatusListener(nodeHex: nodeHex, owner: owner, handler)
-    }
-    func sendData(_ destHash: Data, app: String, aspects: [String], payload: Data) async -> Bool {
-        let answer = await RfedLink.shared.request(nodeHex: nodeHex, path: path, payload: payload)
-        return RfedProtocol.accepted(path, answer).ok
-    }
-    func inOneRun(_ run: () async -> Void) async {
-        await RfedLink.shared.holding(nodeHexes: [nodeHex], run)
-    }
-}
-
 /// The router's LXMF propagation on rfed.link (RFed-spec-next RFed.md §8):
 /// every node of this standard takes LXMF's upload and get as requests on its
 /// link, so this device holds one link to the node and none to its

@@ -736,50 +736,6 @@ uint8_t *retichat_link_request_within(const uint8_t *dest_hash, uint32_t dest_ha
                                        double ceiling_secs,
                                        uint32_t *out_len);
 
-#pragma mark - RFed delivery fallback
-
-/// Callback fired for inbound RFed channel blobs delivered to the local
-/// `rfed.delivery` compatibility destination.
-///
-/// `blob` uses the server wire format: `channel_hash(16) | inner_blob(*)`.
-/// The pointer is only valid for the duration of the callback; copy it before
-/// returning.
-typedef void (*retichat_rfed_blob_callback_t)(
-    void *context,
-    const uint8_t *blob, uint32_t blob_len
-);
-
-/// Start the legacy inbound `rfed.delivery` compatibility destination.
-/// Mixed-version/public RFed nodes still use this when live channel streams
-/// are unavailable.
-int32_t retichat_rfed_delivery_start(uint64_t identity_handle,
-                                      retichat_rfed_blob_callback_t callback,
-                                      void *context);
-
-/// Manually announce the local `rfed.delivery` destination.
-int32_t retichat_rfed_delivery_announce(void);
-
-/// Stop the legacy inbound `rfed.delivery` compatibility destination.
-int32_t retichat_rfed_delivery_stop(void);
-
-#pragma mark - Mesh wake (this device as its own RFed Notify relay)
-
-typedef void (*retichat_notify_wake_callback_t)(
-    void *context,
-    const uint8_t *payload, uint32_t payload_len
-);
-
-/// Host `rfed.notify` under the identity, hand each RFed wake's payload
-/// (RFed-spec Notify.md) to `callback` on a background thread, and publish
-/// it. Writes the 16-byte relay hash to register with RFed to `out_hash`.
-int32_t retichat_notify_relay_start(uint64_t identity_handle,
-                                    retichat_notify_wake_callback_t callback,
-                                    void *context,
-                                    uint8_t *out_hash);
-
-/// Stop hosting `rfed.notify` (a no-op when not started).
-int32_t retichat_notify_relay_stop(void);
-
 #pragma mark - Channel Crypto
 
 /// Encrypt `plaintext` for the named channel.
@@ -795,14 +751,6 @@ uint8_t *retichat_channel_encrypt(const char *name,
 uint8_t *retichat_channel_decrypt(const char *name,
                                    const uint8_t *ciphertext, uint32_t ciphertext_len,
                                    uint32_t *out_len);
-
-/// Compute a PoW stamp for a channel SEND packet.
-/// `payload` = channel_hash(16) | ciphertext (everything before the stamp).
-/// `cost` = required leading-zero bits (must match rfed's stamp_cost). Pass 0 for no stamp.
-/// Returns heap-allocated 32-byte stamp (free with lxmf_free_bytes), or NULL when cost == 0.
-uint8_t *retichat_compute_channel_stamp(const uint8_t *payload, uint32_t payload_len,
-                                         uint32_t cost,
-                                         uint32_t *out_len);
 
 #pragma mark - Channel LXMF Pack / Unpack
 //
@@ -1010,15 +958,6 @@ int32_t  rns_prns_ble_link_closed(uint64_t link);
 //
 // All buffer-returning functions here allocate; free with rns_free_bytes.
 
-/// msgpack payload for /rfed/distro/register and /rfed/distro/unregister:
-///   [ bin(64) device_pubkey, bin(64) distro_pubkey, bin(64) sig(device_pubkey) ]
-/// The signature is made with the DISTRO key: it is what proves the caller may
-/// enrol a device under this distro.
-/// Returns heap bytes (free with rns_free_bytes), or NULL on error.
-uint8_t *retichat_distro_register_payload(uint64_t device_handle,
-                                          uint64_t distro_handle,
-                                          uint32_t *out_len);
-
 /// Seal a packed message for the distro sync proof (RFed SPEC §17.13), once,
 /// when the outbox owes it: encrypt it to the distro (distro_handle must hold
 /// D's private key) and sign the sealed bytes with D's key. `packed` is what
@@ -1032,27 +971,6 @@ uint8_t *retichat_distro_seal(uint64_t distro_handle,
                               const uint8_t *packed, uint32_t packed_len,
                               uint32_t *out_len);
 
-/// msgpack payload for /rfed/distro/list:
-///   [ bin(16) distro_identity_hash, bin(64) distro_pubkey, bin(64) sig(hash) ]
-uint8_t *retichat_distro_list_payload(uint64_t distro_handle, uint32_t *out_len);
-
-/// msgpack payload for /rfed/distro/announce:
-///   [ bin value, bin(64) distro_pubkey, bin(64) sig(value) ]
-/// where value = flags(1) || announce_data, bit 0 signalling a ratchet.
-///
-/// RFed only ever learns the distro PUBLIC key, so it cannot sign an announce
-/// for the distro address itself. Without this the address resolves nowhere and
-/// senders cannot reach it.
-///
-/// `announce_name` is the raw UTF-8 Announce Display Name (DISPLAY_NAMES.md
-/// §2.2), NULL/0 for none: the announce app_data is [name | nil, nil, [0xD0]],
-/// the name cleaned with the announce rules. (This argument used to be caller
-/// app_data; NULL/0 still means "no name".)
-uint8_t *retichat_distro_announce_payload(uint64_t distro_handle,
-                                          const uint8_t *announce_name,
-                                          uint32_t announce_name_len,
-                                          uint32_t *out_len);
-
 /// The distro's lxmf.delivery hash — the address senders actually use.
 /// NOT the identity hash, which is a different value and routes nowhere.
 /// Writes 16 bytes; returns 16 on success, -1 on error.
@@ -1060,7 +978,7 @@ int32_t retichat_distro_delivery_hash(uint64_t distro_handle,
                                       uint8_t *out_buf,
                                       uint32_t buf_len);
 
-/// Decrypt a distro blob (from rfed.delivery or /rfed/pull) and return the
+/// Decrypt a distro blob (pushed on rfed.link, or from /distro/pull) and return the
 /// message as JSON for JSONDecoder:
 ///   { source_hash, timestamp, title, content,
 ///     is_delivery_notification, ticket, distro_transfer_key, sent_to, sent_by,
