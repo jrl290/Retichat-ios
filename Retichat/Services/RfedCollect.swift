@@ -19,6 +19,11 @@
 //  it, and is covered by it; a wake while one runs may name a message stored
 //  after its pulls passed, so the collection runs once more when it ends.
 //
+//  The backup node (RFed-spec-next RFed.md §7.3; RfedBackup): each
+//  collection links home again, and that link is judged; one that cannot be
+//  made activates the backup, whose run collects next. A wake that names the
+//  backup collects there too.
+//
 
 import Foundation
 import UIKit
@@ -28,6 +33,8 @@ final class RfedCollect {
     private let channelClient: RfedChannelClient
     private var turns = Turns()
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    /// A wake named the backup node: the next collection goes there too.
+    private var backupNamed = false
 
     init(repository: ChatRepository, channelClient: RfedChannelClient) {
         self.repository = repository
@@ -35,8 +42,10 @@ final class RfedCollect {
     }
 
     /// Collect, unless a collection runs. `why` is for the log; `linkOpened`:
-    /// asked by a link opening.
-    func request(why: String, linkOpened: Bool = false) {
+    /// asked by a link opening; `naming`: the link address of the node a
+    /// wake names (home's or the backup's, §6.3).
+    func request(why: String, linkOpened: Bool = false, naming node: Data? = nil) {
+        if let node, RfedBackup.shared.isBackup(link: node) { backupNamed = true }
         guard turns.ask(linkOpened: linkOpened) else { return }
         beginBackgroundTime()
         Task {
@@ -55,9 +64,25 @@ final class RfedCollect {
     /// it: its answer lists what waits, and RfedHello pulls it in James's
     /// order (RFed-spec-next RFed.md §3.2). Returns when that run has ended.
     private func collect(why: String) async {
-        let node = UserPreferences.shared.effectiveRfedNodeIdentityHash
+        let prefs = UserPreferences.shared
+        let named = backupNamed
+        backupNamed = false
+        // A wake that names the backup: there with the hello it is owed (RfedBackup.woken).
+        let backup = prefs.effectiveRfedBackupNodeIdentityHash
+        if named, RfedBackup.shared.woken(naming: backup, sayHello: false) {
+            print("[RfedCollect] collecting at the backup node (\(why)): the hello says what waits")
+            await RfedHello.shared.collect(nodeHex: backup)
+        }
+        // Home, linked again at each wake: a link that cannot be made turns to the backup (§7.3).
+        let node = prefs.effectiveRfedNodeIdentityHash
         print("[RfedCollect] collecting (\(why)): the hello says what waits")
+        RfedBackup.shared.linkingHome()
         await RfedHello.shared.collect(nodeHex: node)
+        let inUse = prefs.rfedNodeInUse
+        if inUse != RfedLink.normal(node), !named {
+            print("[RfedCollect] home could not be linked: collecting at the backup node in its place")
+            await RfedHello.shared.collect(nodeHex: inUse)
+        }
     }
 
     /// Time to finish when the app is in the background. iOS may still

@@ -339,6 +339,8 @@ final class RfedDistroClient: ObservableObject {
     private var forgetInProgress = false
     private var pullTask: Task<DistroFirst.PullOutcome, Never>?
     private var pullTaskKey: RegKey?
+    /// The node the pull in flight is at (the backup's when home is back, RfedBackup).
+    private var pullTaskNode: String?
     private var protectedDataObserver: NSObjectProtocol?
 
     private init() {
@@ -365,7 +367,8 @@ final class RfedDistroClient: ObservableObject {
     // MARK: - Destinations
 
     /// The RFed node: every distro operation is a request on its rfed.link
-    /// (RFed-spec Link.md; RfedLink.swift).
+    /// (RFed-spec Link.md; RfedLink.swift), the backup's in its place while
+    /// the backup is activated (RfedLink.serving, RFed-spec-next RFed.md §7.3).
     private var rfedNode: String {
         UserPreferences.shared.effectiveRfedNodeIdentityHash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
@@ -458,7 +461,7 @@ final class RfedDistroClient: ObservableObject {
     func registerIfNeeded() {
         guard !forgetInProgress, client != nil, let k = currentKey() else { return }
         if registeredKey == k { return }
-        guard RfedLink.shared.hellos[rfedNode] != nil else {
+        guard RfedLink.shared.hellos[RfedLink.serving(rfedNode)] != nil else {
             print("[Distro] registration waits for the home node's hello")
             return
         }
@@ -479,33 +482,43 @@ final class RfedDistroClient: ObservableObject {
         }
     }
 
-    /// What the home node's hello says of the Distro (§3.2, list 2), brought
-    /// in step: registered there, or registered now; its announce handed in
-    /// when the node holds none, or a day or more after the last (§5.2); a
-    /// registration under a Distro this device no longer holds removed. The
-    /// pull is RfedHello's, after this.
-    func atHello(node: String, listed: [String: Bool], unregister: [String]) async {
+    /// What the hello of the home node, or of the backup node that holds the
+    /// same registrations (RFed-spec-next RFed.md §7.1), says of the Distro
+    /// (§3.2, list 2), brought in step at that node: registered there, or
+    /// registered now; its announce handed in when the node holds none, or a
+    /// day or more after the last there (§5.2); a registration under a Distro
+    /// this device no longer holds removed. The pull is RfedHello's, after
+    /// this. False when a request there was not taken.
+    @discardableResult
+    func atHello(node: String, listed: [String: Bool], unregister: [String]) async -> Bool {
         let node = RfedLink.normal(node)
-        guard node == rfedNode, client != nil else { return }
+        guard RfedBackup.shared.holdsHomeLists(node), client != nil else { return true }
+        var ok = true
         for distro in unregister {
-            let gone = await self.unregister(distroHex: distro)
+            let gone = await self.unregister(distroHex: distro, at: node)
             print("[Distro] the node listed a registration under \(distro.prefix(8)), not held here: \(gone ? "removed" : "not removed")")
+            ok = ok && gone
         }
-        guard !forgetInProgress, let k = currentKey(), let mine = DistroManager.shared.deliveryHashHex?.lowercased() else { return }
+        guard !forgetInProgress, let k = currentKey(), let mine = DistroManager.shared.deliveryHashHex?.lowercased() else { return ok }
         guard let holdsAnnounce = listed[mine] else {
-            await register(k, atHello: true)
-            return
+            return await register(k, atHello: true, at: node) && ok
         }
-        registeredKey = k
-        status.registered = true
-        status.lastError = nil
-        writePullRoute()
+        // The node that serves this device is the one the Identity screen tells of.
+        let serving = node == RfedLink.serving(rfedNode)
+        if serving {
+            registeredKey = k
+            status.registered = true
+            status.lastError = nil
+            writePullRoute()
+        }
         let dayGone = Date().timeIntervalSince(lastAnnounce(node: node)) >= 24 * 3600
         if !holdsAnnounce || dayGone {
-            _ = await publishAnnounce(k)
-        } else {
+            // A refused announce is not fatal (`publishAnnounce`): the next hello a day on hands one in.
+            _ = await publishAnnounce(k, at: node)
+        } else if serving {
             status.announced = true
         }
+        return ok
     }
 
     /// Register, then hand the node the Distro's announce; after an adopt or
@@ -515,43 +528,57 @@ final class RfedDistroClient: ObservableObject {
     /// key, its signature over this device's public key]; the link's identity
     /// is the device. The announce (§5.2) is what makes the address
     /// resolvable and marks it a Distro; the node only ever learns the Distro's
-    /// public key, so it cannot make that announce itself.
-    private func register(_ k: RegKey, atHello: Bool) async {
-        guard let client else { return }
+    /// public key, so it cannot make that announce itself. At `node`, the
+    /// backup's (§7.3) at an in-step run; else at the node that serves this
+    /// device. True when the node took the registration.
+    @discardableResult
+    private func register(_ k: RegKey, atHello: Bool, at node: String? = nil) async -> Bool {
+        guard let client else { return false }
+        let node = node ?? RfedLink.serving(rfedNode)
+        let serving = node == RfedLink.serving(rfedNode)
         guard let devicePublicKey = RetichatBridge.shared.identityPublicKey(handle: client.identityHandle),
               let payload = RfedProtocol.distroRegister(distro: k.handle, devicePublicKey: devicePublicKey) else {
             fail(k, "register payload: \(RetichatBridge.shared.rnsLastError() ?? "unknown error")")
-            return
+            return false
         }
-        guard RfedLink.shared.status(nodeHex: rfedNode) == 3 else {
+        guard RfedLink.shared.status(nodeHex: node) == 3 else {
             // Not an error: the next link's hello registers (atHello).
-            RfedLink.shared.ensure(nodeHex: rfedNode)
+            RfedLink.shared.ensure(nodeHex: node)
             print("[Distro] register waits for the home node's next hello")
-            return
+            return false
         }
-        let resp = await RfedLink.shared.request(nodeHex: rfedNode, path: "/distro/register", payload: payload)
+        let resp = await RfedLink.shared.request(nodeHex: node, path: "/distro/register", payload: payload)
         guard isCurrent(k) else {
             print("[Distro] register result dropped: superseded")
-            return
+            return false
         }
         let verdict = RfedProtocol.accepted("/distro/register", resp)
         guard verdict.ok else {
             // A refusal, or no answer, waits for the next hello: sending
             // again at once would be a retry loop.
-            fail(k, "registration: \(verdict.reason ?? "no answer")")
-            return
+            if serving { fail(k, "registration: \(verdict.reason ?? "no answer")") }
+            else { print("[Distro] registration at \(node.prefix(8)): \(verdict.reason ?? "no answer")") }
+            return false
+        }
+        guard serving else {
+            print("[Distro] registered at the backup node \(node.prefix(8))")
+            _ = await publishAnnounce(k, at: node)
+            return true
         }
         registeredKey = k
         status.registered = true
         status.lastError = nil
         print("[Distro] registered with RFed")
         writePullRoute()
-        guard await publishAnnounce(k) else { return }
+        // The backup holds the same registrations (RfedBackup, §7.3).
+        if !atHello { RfedBackup.shared.registrationsChanged() }
+        guard await publishAnnounce(k, at: node) else { return true }
         if !atHello {
             // Whatever waits for a Distro just adopted: the announce's answer
             // is the readiness event (DESIGN_PRINCIPLES.md §5, §7).
             await pull()
         }
+        return true
     }
 
     /// Where the NSE pulls from when a push comes for the distro, and the
@@ -568,10 +595,13 @@ final class RfedDistroClient: ObservableObject {
     }
 
     /// Hand the node a new announce of the Distro Address (§5.2), carrying
-    /// the Announce Display Name (DISPLAY_NAMES.md §2.2) in today's app_data.
-    /// false when none could be made or the result was superseded; a refusal
-    /// is recorded in status.
-    private func publishAnnounce(_ k: RegKey) async -> Bool {
+    /// the Announce Display Name (DISPLAY_NAMES.md §2.2) in today's app_data:
+    /// at `node`, the backup's at an in-step run (§7.3), else at the node that
+    /// serves this device. false when none could be made or the result was
+    /// superseded; a refusal at the serving node is recorded in status.
+    private func publishAnnounce(_ k: RegKey, at node: String? = nil) async -> Bool {
+        let node = node ?? RfedLink.serving(rfedNode)
+        let serving = node == RfedLink.serving(rfedNode)
         guard let appData = RfedProtocol.distroAppData(announceName: UserPreferences.shared.announceDisplayName),
               let announce = RfedProtocol.distroAnnounce(distro: k.handle, appData: appData, ratchet: nil) else {
             status.announced = false
@@ -579,7 +609,6 @@ final class RfedDistroClient: ObservableObject {
             print("[Distro] \(status.lastError ?? "")")
             return false
         }
-        let node = rfedNode
         let aresp = await RfedLink.shared.request(nodeHex: node, path: "/distro/announce", payload: announce)
         guard isCurrent(k) else {
             print("[Distro] announce result dropped: superseded")
@@ -587,15 +616,17 @@ final class RfedDistroClient: ObservableObject {
         }
         let verdict = RfedProtocol.accepted("/distro/announce", aresp)
         if verdict.ok {
-            status.announced = true
+            if serving { status.announced = true }
             UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "rfed_distro_announced_\(node)")
-            print("[Distro] RFed accepted the Distro's announce")
+            print("[Distro] RFed \(node.prefix(8)) accepted the Distro's announce")
         } else {
             // Not fatal: registration stands and fan-out still works for anyone
             // who already holds a path; new senders cannot resolve the address.
             let said = "Distro announce: \(verdict.reason ?? "no answer")"
-            status.announced = false
-            status.lastError = said
+            if serving {
+                status.announced = false
+                status.lastError = said
+            }
             print("[Distro] \(said)")
         }
         return true
@@ -605,11 +636,16 @@ final class RfedDistroClient: ObservableObject {
     /// is made here and handed to RFed, so hand RFed a new one now, as every
     /// delivery destination must carry the change (§2.2, RFed §5.2 "whenever
     /// what the announce says changes"). Only once registered for this stack
-    /// run: a registration still to come sends the new name itself.
+    /// run: a registration still to come sends the new name itself. The
+    /// backup node gets it at an in-step run, whose hello finds its last
+    /// announce there out of date (RfedBackup, §7.3).
     func republishAnnounce() {
         guard let k = currentKey(), registeredKey == k else { return }
+        let backup = UserPreferences.shared.effectiveRfedBackupNodeIdentityHash
+        if !backup.isEmpty { UserDefaults.standard.removeObject(forKey: "rfed_distro_announced_\(backup)") }
         Task { [weak self] in
             _ = await self?.publishAnnounce(k)
+            RfedBackup.shared.announceChanged()
         }
     }
 
@@ -624,9 +660,11 @@ final class RfedDistroClient: ObservableObject {
         return await unregister(distroHex: Data(hash).hexString)
     }
 
-    private func unregister(distroHex: String) async -> Bool {
+    /// At `node`, the backup's at an in-step run (§7.3); else at the node
+    /// that serves this device.
+    private func unregister(distroHex: String, at node: String? = nil) async -> Bool {
         guard let payload = RfedProtocol.request(["path": "/distro/unregister", "distro": distroHex]) else { return false }
-        let resp = await RfedLink.shared.request(nodeHex: rfedNode, path: "/distro/unregister", payload: payload)
+        let resp = await RfedLink.shared.request(nodeHex: node ?? rfedNode, path: "/distro/unregister", payload: payload)
         return RfedProtocol.accepted("/distro/unregister", resp).ok
     }
 
@@ -644,9 +682,19 @@ final class RfedDistroClient: ObservableObject {
         await pullOutcome().blobs
     }
 
-    /// `pull`, with how it ended (DistroFirst.PullOutcome).
-    func pullOutcome() async -> DistroFirst.PullOutcome {
-        if let running = pullTask, let rk = pullTaskKey, isCurrent(rk) {
+    /// What waits at `nodeHex` for the Distros, pulled there: the backup's
+    /// queue when home is back, a node's given up before its `/forget`
+    /// (RFed-spec-next RFed.md §7.3). Returns the number of blobs received.
+    @discardableResult
+    func pull(nodeHex: String) async -> Int {
+        await pullOutcome(at: RfedLink.normal(nodeHex)).blobs
+    }
+
+    /// `pull`, with how it ended (DistroFirst.PullOutcome): at `node`, else at
+    /// the node that serves this device.
+    func pullOutcome(at node: String? = nil) async -> DistroFirst.PullOutcome {
+        let node = node ?? RfedLink.serving(rfedNode)
+        if let running = pullTask, let rk = pullTaskKey, isCurrent(rk), pullTaskNode == node {
             return await running.value
         }
         guard client != nil else { return .init(blobs: 0, unfinished: "the stack is not started", morePending: false) }
@@ -657,14 +705,16 @@ final class RfedDistroClient: ObservableObject {
         }
         let task = Task { [weak self] () -> DistroFirst.PullOutcome in
             guard let self else { return .init(blobs: 0, unfinished: "the distro client is gone", morePending: false) }
-            return await self.runPull(k, dest)
+            return await self.runPull(k, dest, at: node)
         }
         pullTask = task
         pullTaskKey = k
+        pullTaskNode = node
         let outcome = await task.value
         if pullTask == task {
             pullTask = nil
             pullTaskKey = nil
+            pullTaskNode = nil
         }
         return outcome
     }
@@ -693,8 +743,9 @@ final class RfedDistroClient: ObservableObject {
 
     /// Rounds are sequential and awaited, never concurrent, each a request
     /// on rfed.link, which identified as this device (the pull
-    /// authenticates by link identity, Link.md "Identify").
-    private func runPull(_ k: RegKey, _ dest: Data) async -> DistroFirst.PullOutcome {
+    /// authenticates by link identity, Link.md "Identify"), at `rfedNode`:
+    /// the node that serves this device, or the one a pull names.
+    private func runPull(_ k: RegKey, _ dest: Data, at rfedNode: String) async -> DistroFirst.PullOutcome {
         var total = 0
         var unfinished: String?
         var more = false
@@ -1205,6 +1256,8 @@ final class RfedDistroClient: ObservableObject {
         // A key adopted meanwhile (result == .superseded) had its register
         // blocked by forgetInProgress; enrol it now. No-op without a key.
         registerIfNeeded()
+        // The backup holds the same registrations: its own is removed there too (RfedBackup, §7.3).
+        RfedBackup.shared.registrationsChanged()
 
         if !confirmed {
             print("[Distro] forget: RFed did not confirm unregister (stack running=\(client != nil))")

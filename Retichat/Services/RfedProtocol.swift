@@ -171,6 +171,18 @@ enum RfedProtocol {
         return Unmanaged.passUnretained(callback).toOpaque()
     }
 
+    /// The callback kept under `key`, or `call` kept there now. For a hello
+    /// set again while one is on its way (the backup's silent and active
+    /// hellos, RfedBackup): the hello on its way still holds the first one's
+    /// pointer, so that one is never released.
+    nonisolated private static func keepOnce(_ key: String, _ call: @escaping @Sendable (String) -> Void) -> UnsafeMutableRawPointer {
+        keptLock.lock(); defer { keptLock.unlock() }
+        if let held = kept[key] { return Unmanaged.passUnretained(held).toOpaque() }
+        let callback = Callback(call)
+        kept[key] = callback
+        return Unmanaged.passUnretained(callback).toOpaque()
+    }
+
     nonisolated private static let jsonTrampoline: retichat_rfed_json_cb = { context, json in
         guard let context, let json else { return }
         Unmanaged<Callback>.fromOpaque(context).takeUnretainedValue().call(String(cString: json))
@@ -178,12 +190,24 @@ enum RfedProtocol {
 
     /// Say `/hello` on each new held link to `nodeLink`, after identify; the
     /// link is ACTIVE only once the node accepts it. `answered` gets each
-    /// outcome as JSON. Set before the link opens.
+    /// outcome as JSON. Set before the link opens; set again, it replaces the
+    /// hello (active or silent, `since`, §3.2). The first `answered` for each
+    /// of the two is kept, one for active hellos and one for silent ones: a
+    /// hello on its way may still call it, and its answer tells which hello
+    /// it answers (RfedBackup).
     nonisolated static func setHello(nodeLink: Data, active: Bool, since: Int64?, _ answered: @escaping @Sendable (String) -> Void) {
-        let context = keep("hello:" + hex(nodeLink), answered)
+        let context = keepOnce("hello:" + hex(nodeLink) + (active ? ":active" : ":silent"), answered)
         nodeLink.withUnsafeBytes { buf in
             _ = retichat_rfed_set_hello(buf.baseAddress?.assumingMemoryBound(to: UInt8.self), UInt32(nodeLink.count),
                                         active ? 1 : 0, since ?? -1, jsonTrampoline, context)
+        }
+    }
+
+    /// No hello on new links to `nodeLink` from now on: a link that says
+    /// `/forget` in place of its hello (§3.6), after a refused one (§7.3).
+    nonisolated static func clearHello(nodeLink: Data) {
+        nodeLink.withUnsafeBytes { buf in
+            _ = retichat_rfed_clear_hello(buf.baseAddress?.assumingMemoryBound(to: UInt8.self), UInt32(nodeLink.count))
         }
     }
 
@@ -214,6 +238,14 @@ enum RfedProtocol {
     /// with LXMF's terms (§8), on a thread of the stack's. One for the process.
     nonisolated static func onPropagationHeard(_ heard: @escaping @Sendable (String) -> Void) {
         _ = retichat_rfed_on_propagation_heard(jsonTrampoline, keep("propagation heard", heard))
+    }
+
+    /// `heard(json)` on each node's `rfed.link` announce, a path response
+    /// included: `{"node", "link", "name", "version", "backup", "usable",
+    /// "hops"}`, `hops` null when no path is held. The backup node is chosen
+    /// from these (§7.3). On a thread of the stack's. One for the process.
+    nonisolated static func onNodeHeard(_ heard: @escaping @Sendable (String) -> Void) {
+        _ = retichat_rfed_on_node_heard(jsonTrampoline, keep("node heard", heard))
     }
 
     // MARK: - §4.2 Stamps

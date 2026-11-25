@@ -418,8 +418,8 @@ final class DistroOutboxRuntime: ObservableObject {
         let node = hash16(UserPreferences.shared.effectiveLxmfPropagationHash)
         port.setNode(node, rfedDerived: hash16(UserPreferences.shared.rfedDerivedLxmfPropagationHash))
         // While the router's propagation goes on the RFed node's rfed.link, so do the uploads
-        // (RfedPropagationCarrier).
-        let rfedNode = UserPreferences.shared.effectiveRfedNodeIdentityHash.lowercased()
+        // (RfedPropagationCarrier): the backup's while it is activated (RFed-spec-next RFed.md §7.3).
+        let rfedNode = UserPreferences.shared.rfedNodeInUse.lowercased()
         if let node, RfedPropagationCarrier.shared.carries(node), let dest = RfedLink.destHash(nodeHex: rfedNode) {
             port.setRfedLink(dest: dest, node: rfedNode)
         } else {

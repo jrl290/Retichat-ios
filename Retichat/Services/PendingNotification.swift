@@ -757,6 +757,28 @@ nonisolated enum PendingNotification {
         return decodeDistroPullRoute(text)
     }
 
+    /// App side: the backup node's rfed.link and the node destinations its
+    /// path can be seeded from (RFed-spec-next RFed.md §7.3; RfedBackup), in
+    /// the pull route's form; nil while there is none. A wake that names it
+    /// is acted on, and its pulls go there (NotificationService).
+    static func writeBackupRoute(_ route: DistroPullRoute?) {
+        guard let dir = containerURL else { return }
+        let file = dir.appendingPathComponent("rfed_backup_route.txt")
+        guard let route, isHash(route.destination) else {
+            try? FileManager.default.removeItem(at: file)
+            return
+        }
+        try? Data(encodeDistroPullRoute(route).utf8).write(to: file, options: .atomic)
+    }
+
+    /// NSE side.
+    static func readBackupRoute() -> DistroPullRoute? {
+        guard let dir = containerURL,
+              let text = try? String(contentsOf: dir.appendingPathComponent("rfed_backup_route.txt"),
+                                     encoding: .utf8) else { return nil }
+        return decodeDistroPullRoute(text)
+    }
+
     private static var nseDistroBlobDir: URL? {
         guard let dir = containerURL else { return nil }
         let blobs = dir.appendingPathComponent("nse_distro_blobs", isDirectory: true)

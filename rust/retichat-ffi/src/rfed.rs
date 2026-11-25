@@ -183,6 +183,17 @@ pub extern "C" fn retichat_rfed_on_propagation_heard(callback: RetichatRfedJsonC
     0
 }
 
+/// Call `callback` with each node's `rfed.link` announce that arrives, a path
+/// response included, as JSON: `{"node", "link", "name", "version", "backup",
+/// "usable", "hops"}`, `hops` null when no path is held (`rfed_app::on_node_heard`).
+/// The app picks its backup node from these (RFed.md §7.3: the nearest other
+/// node whose announce says backup). One for the process. 0.
+#[no_mangle]
+pub extern "C" fn retichat_rfed_on_node_heard(callback: RetichatRfedJsonCallback, context: *mut c_void) -> i32 {
+    rfed_app::on_node_heard(json_callback(callback, context));
+    0
+}
+
 /// The hello, then each request of `requests` (a JSON list of objects as
 /// `retichat_rfed_request` takes them), in turn on one link to `node_link`
 /// identified as the identity of handle `device`: for the notification

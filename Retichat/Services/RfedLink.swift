@@ -29,6 +29,13 @@
 //  RFed"): RFed wakes its own wake address instead of pushing, the link opens
 //  for requests only, and it closes once none waits.
 //
+//  The backup node (§7, RfedBackup.swift): its link says a silent hello
+//  while the backup is not activated. While it is, the backup is the node in
+//  use: a request, a status or a post's cost asked of the home node is the
+//  backup's (`serving`), so every service follows it with no change of its
+//  own. Each hello's outcome, each answer and push from home, and each link
+//  that goes down are told to RfedBackup, which finds home down by them.
+//
 
 import Foundation
 
@@ -141,6 +148,15 @@ final class RfedLink {
         return node.heard && !node.usable
     }
 
+    /// The node a request for `nodeHex` goes to: the backup node in place of
+    /// the home node while the backup is activated (RFed-spec-next RFed.md
+    /// §7.3: "post through the node it is linked to"), else `nodeHex` itself.
+    static func serving(_ nodeHex: String) -> String {
+        let node = normal(nodeHex)
+        let prefs = UserPreferences.shared
+        return node == normal(prefs.effectiveRfedNodeIdentityHash) ? normal(prefs.rfedNodeInUse) : node
+    }
+
     /// Set up the link to `nodeHex` (once per node and stack) and start
     /// opening it. Returns its destination hash, or nil with no stack, a bad
     /// node hash, or a node of an old version.
@@ -157,7 +173,7 @@ final class RfedLink {
             let ok = csm.setAppLinkOutboundSetup(
                 destHash: dest, identify: true, paths: [Self.pushChannelDelivery, Self.pushLxmf]
             ) { path, data in
-                RfedLink.onPush(path: path, data: data)
+                RfedLink.onPush(path: path, data: data, from: node)
             }
             guard ok else {
                 print("[RfedLink] rfed.link setup refused for \(node.prefix(8)): \(RetichatBridge.shared.rnsLastError() ?? "no stack")")
@@ -167,49 +183,102 @@ final class RfedLink {
             csm.setAppLinkStatusHandler(destHash: dest) { [weak self] status in
                 self?.onStatus(node: node, status: status)
             }
-            // §3.1: the hello on each new link, after its identify. The node
-            // serves this device here (`active`); a backup's silent
-            // registration comes with stage 7 of the move.
-            RfedProtocol.setHello(nodeLink: dest, active: true, since: nil) { json in
-                Task { @MainActor in RfedLink.shared.helloAnswered(node: node, json: json) }
-            }
             RfedPropagationCarrier.shared.sync(nodeHex: node)
         }
+        // At each call: a link opened from now on says the hello wanted there now.
+        applyHello(node: node, dest: dest)
         if csm.appLinkStatus(destHash: dest) != 3 {
             csm.openHeldAppLink(destHash: dest, app: "rfed", aspects: ["link"])
         }
         return dest
     }
 
-    /// The link's status (3 is ACTIVE), 0 with no node.
+    /// §3.1: the hello on each new link to `node`, after its identify, as
+    /// RfedBackup wants it there: active where this device is served, silent
+    /// at its backup node while the backup is not activated, with `since` at
+    /// the hello that activates it (§3.2, §7.3); none where `/forget` goes in
+    /// its place (§3.6).
+    private func applyHello(node: String, dest: Data) {
+        guard let hello = RfedBackup.shared.helloAt(node) else {
+            RfedProtocol.clearHello(nodeLink: dest)
+            return
+        }
+        // Each answer says which hello it answers: the last hello decides at the node (§3.2).
+        let active = hello.active
+        RfedProtocol.setHello(nodeLink: dest, active: hello.active, since: hello.since) { json in
+            Task { @MainActor in RfedLink.shared.helloAnswered(node: node, json: json, active: active) }
+        }
+    }
+
+    /// The hello a link set up to `nodeHex` says when it opens again, set as
+    /// RfedBackup wants it now (an app-links reopen says it).
+    func refreshHello(nodeHex: String) {
+        let node = Self.normal(nodeHex)
+        guard setUp.contains(node), let dest = Self.destHash(nodeHex: node) else { return }
+        applyHello(node: node, dest: dest)
+    }
+
+    /// Say at `nodeHex` the hello RfedBackup wants there now: again on the
+    /// link held there (§10), else as the opening of a new link. `.opening`
+    /// while a link there is opening, whose hello may have gone before this
+    /// one was wanted: its answer says which it was (RfedBackup). A hello
+    /// said is told to RfedBackup, which counts those in flight.
+    @discardableResult
+    func sayHello(nodeHex: String) -> RfedHelloSaid {
+        let node = Self.normal(nodeHex)
+        guard let dest = Self.destHash(nodeHex: node) else { return .notSaid }
+        let status = ConnectionStateManager.shared.appLinkStatus(destHash: dest)
+        // Set up with the hello wanted now, for a link that opens; one down is opened.
+        guard ensure(nodeHex: node) != nil else { return .notSaid }
+        let said: RfedHelloSaid = RfedProtocol.helloAgain(nodeLink: dest) ? .said
+            : (status == 1 || status == 2 ? .opening : .said)
+        if said == .said { RfedBackup.shared.helloSaid(node: node) }
+        return said
+    }
+
+    /// Close the link to `nodeHex`: the backup's after its silent hello's run,
+    /// a node's given up after its `/forget` (§7.3).
+    func close(nodeHex: String) {
+        guard let dest = Self.destHash(nodeHex: nodeHex) else { return }
+        ConnectionStateManager.shared.closeAppLink(destHash: dest)
+    }
+
+    /// The link's status (3 is ACTIVE), 0 with no node: the backup's in place
+    /// of home's while the backup is activated (`serving`).
     func status(nodeHex: String) -> Int32 {
-        guard let dest = Self.destHash(nodeHex: nodeHex) else { return 0 }
+        guard let dest = Self.destHash(nodeHex: Self.serving(nodeHex)) else { return 0 }
         return ConnectionStateManager.shared.appLinkStatus(destHash: dest)
     }
 
-    /// A request on `nodeHex`'s rfed.link. Returns the answer's bytes, or nil
-    /// when the link or the request failed inside the 5 s budget.
+    /// A request on `nodeHex`'s rfed.link, the backup's in place of home's
+    /// while the backup is activated (`serving`). Returns the answer's bytes,
+    /// or nil when the link or the request failed inside the 5 s budget.
     func request(nodeHex: String, path: String, payload: Data) async -> Data? {
-        guard let dest = ensure(nodeHex: nodeHex) else { return nil }
+        let node = Self.serving(nodeHex)
+        guard let dest = ensure(nodeHex: node) else { return nil }
         let answer = await ConnectionStateManager.shared.appLinkSend(
             destHash: dest, app: "rfed", aspects: ["link"], path: path, payload: payload)
-        closeIfIdle(nodeHex: nodeHex, dest: dest)
+        // An answer from home: when the device last heard from it (§7.3, `since`).
+        if answer != nil { RfedBackup.shared.heard(from: node) }
+        closeIfIdle(nodeHex: node, dest: dest)
         return answer
     }
 
-    /// The cost of a post at `nodeHex` (§4.2): a VIP's own, from the node's
-    /// last hello, else the cost its announce gives (§2); nil when neither is
-    /// known, or the node asks none.
+    /// The cost of a post at `nodeHex` (§4.2), at the node in use in place of
+    /// home (`serving`): a VIP's own, from the node's last hello, else the
+    /// cost its announce gives (§2); nil when neither is known, or the node
+    /// asks none.
     func postCost(nodeHex: String) -> Int? {
-        let node = Self.normal(nodeHex)
+        let node = Self.serving(nodeHex)
         if let vip = hellos[node]?["vip_cost"] as? Int { return vip }
         return RfedProtocol.node(identityHex: node)?.cost
     }
 
-    /// Ask the network for `nodeHex`'s announce: a post refused
-    /// `stamp_invalid` may have met a cost the node has changed (§4.2).
+    /// Ask the network for `nodeHex`'s announce (the node in use's in place
+    /// of home's): a post refused `stamp_invalid` may have met a cost the
+    /// node has changed (§4.2).
     func askForAnnounce(nodeHex: String) {
-        guard let dest = Self.destHash(nodeHex: nodeHex) else { return }
+        guard let dest = Self.destHash(nodeHex: Self.serving(nodeHex)) else { return }
         _ = RetichatBridge.shared.transportRequestPath(destHash: dest)
     }
 
@@ -229,7 +298,8 @@ final class RfedLink {
     /// between its requests (staging, 2026-11-05: closed after each channel
     /// pull, every pull opened a link of its own over LoRa).
     func holding<T>(nodeHexes: [String], _ run: () async -> T) async -> T {
-        let nodes = Set(nodeHexes.map { Self.normal($0) })
+        // The links the run's requests go on: the backup's in place of home's while it is activated.
+        let nodes = Set(nodeHexes.map { Self.serving($0) })
         for node in nodes { runs[node, default: 0] += 1 }
         defer {
             for node in nodes {
@@ -262,6 +332,12 @@ final class RfedLink {
 
     private func onStatus(node: String, status: UInt8) {
         for handler in Array((statusListeners[node] ?? [:]).values) { handler(status) }
+        // Down (DISCONNECTED, or none): home's link at a start or a wake that
+        // never came up is home down; a hello said there gets no answer
+        // (RfedBackup, §7.3). An old-version node gives way instead (below).
+        if status == 4 || status == 0, !Self.announcesOldVersion(nodeHex: node) {
+            RfedBackup.shared.linkDown(node: node)
+        }
         guard status == 3 else { return }
         judgeConnection(node: node)
         // The path response before the link carried the node's announces.
@@ -285,8 +361,15 @@ final class RfedLink {
 
     /// The node's answer to the hello on a new link (§3.2). A hello not
     /// accepted closed the link (app-links), and the next event opens the next.
-    private func helloAnswered(node: String, json: String) {
+    private func helloAnswered(node: String, json: String, active: Bool) {
         let answer = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] ?? [:]
+        // Each outcome to RfedBackup (§7.3): home's tells when the device last
+        // heard from it, and whether it is down (a refusal is an answer, no
+        // answer is down); the backup's, what follows there. An old-version
+        // node's unanswered hello is no home down: that node gives way (below).
+        if answer["ok"] as? Bool == true || !Self.announcesOldVersion(nodeHex: node) {
+            RfedBackup.shared.helloOutcome(node: node, answer: answer, active: active)
+        }
         guard answer["ok"] as? Bool == true else {
             hellos[node] = nil
             print("[RfedLink] \(node.prefix(8)): hello not accepted (\(answer["reason"] as? String ?? "an unreadable answer"))")
@@ -309,6 +392,11 @@ final class RfedLink {
         if let dest = Self.destHash(nodeHex: node), setUp.contains(node) {
             ConnectionStateManager.shared.closeAppLink(destHash: dest)
         }
+        if RfedBackup.shared.isBackup(node) {
+            // Its link is not made (ensure): no backup is used until another is chosen.
+            print("[RfedLink] the backup node \(node.prefix(8)) announces an old version: not used as backup (§11.1)")
+            return
+        }
         let prefs = UserPreferences.shared
         let chosen = UserPreferences.normalizedHex(prefs.rfedNodeIdentityHash)
         if chosen == node, node != UserPreferences.defaultRfedNodeIdentityHash {
@@ -321,10 +409,12 @@ final class RfedLink {
         oldNodeTaker?(node)
     }
 
-    /// A push from the node. True only when this device now holds the item;
+    /// A push from `node`. True only when this device now holds the item;
     /// false is a refusal, `[false, "failed"]` on the link (§3.4). Runs on a
     /// link worker thread.
-    nonisolated private static func onPush(path: String, data: Data) -> Bool {
+    nonisolated private static func onPush(path: String, data: Data, from node: String) -> Bool {
+        // A push on home's link: when the device last heard from it (§7.3, `since`).
+        Task { @MainActor in RfedBackup.shared.heard(from: node) }
         guard let handler = pushHandlers.get(path) else {
             print("[RfedLink] push on \(path) with no taker: refused")
             return false
@@ -395,23 +485,66 @@ final class RfedPropagationCarrier {
 
     private var listening = false
 
+    /// The fetch from LXMF owed until the carrier is set for the node in use
+    /// (`owe`), and what runs it.
+    private var owed = OwedLxmfFetch()
+    private var owedFetch: (@MainActor () async -> Void)?
+
     private init() {}
 
     /// Whether the router's propagation to `node` (an `lxmf.propagation`
     /// hash) goes on rfed.link.
     func carries(_ node: Data) -> Bool { carried == node.hexString }
 
+    /// Whether a fetch from LXMF at `nodeHex`, the node in use, waits for its
+    /// carrier: the router propagates through that node's own
+    /// `lxmf.propagation` (no override in Settings), no carrier is set for it,
+    /// and LXMF's terms there are still to be heard (§8), the announce `sync`
+    /// sets the carrier on.
+    func awaitsTerms(nodeHex: String) -> Bool {
+        guard let known = RfedProtocol.node(identityHex: RfedLink.normal(nodeHex)),
+              !(known.heard && !known.usable), known.lxmfAsks == nil else { return false }
+        let propagation = known.propagation.hexString
+        return carried != propagation
+            && RfedLink.normal(UserPreferences.shared.effectiveLxmfPropagationHash) == propagation
+    }
+
+    /// Owe `fetch` to `nodeHex` until the carrier is set for it, the event of
+    /// its `lxmf.propagation` announce (`sync`), and run it then, once. Not on
+    /// a link of the router's own: at the switch to the backup such a fetch
+    /// went before the backup's terms came, failed, and nothing fetched again
+    /// (the Android check on the M5, 2026-11-25). One is owed: a later one
+    /// takes its place.
+    func owe(nodeHex: String, _ fetch: @escaping @MainActor () async -> Void) {
+        owed.owe(RfedLink.normal(nodeHex))
+        owedFetch = fetch
+        print("[RfedPropagation] \(nodeHex.prefix(8)): LXMF's fetch owed until its carrier is set (LXMF's terms there not heard yet)")
+    }
+
+    /// The node in use is `nodeHex` now (RfedBackup): a fetch owed to another is dropped.
+    func nodeInUse(_ nodeHex: String) {
+        owed.nodeInUse(RfedLink.normal(nodeHex))
+        if owed.node == nil { owedFetch = nil }
+    }
+
+    /// The stack stopped: the fetch owed on it goes with it.
+    func stackStopped() {
+        owed.drop()
+        owedFetch = nil
+    }
+
     /// Set the router's carrier to `nodeHex`'s rfed.link at the cost LXMF's
     /// announce there asks, or take it away from a node of an old version;
     /// only for the node this device propagates through (Settings, else the
-    /// default). True when the carrier is set.
+    /// default; the backup node in its place while the backup is activated,
+    /// RFed-spec-next RFed.md §7.3). True when the carrier is set.
     @discardableResult
     func sync(nodeHex: String, client given: LxmfClient? = nil) -> Bool {
         listen()
-        let node = RfedLink.normal(nodeHex)
+        let node = RfedLink.serving(nodeHex)
         // Only the node this device propagates through decides: it also links
         // to the nodes its channels live on.
-        guard node == RfedLink.normal(UserPreferences.shared.effectiveRfedNodeIdentityHash),
+        guard node == RfedLink.normal(UserPreferences.shared.rfedNodeInUse),
               let client = given ?? ConnectionStateManager.shared.registeredLxmfClient,
               let identity = Data(hexString: node), identity.count == 16 else { return false }
         let known = RfedProtocol.node(identityHex: node)
@@ -436,6 +569,12 @@ final class RfedPropagationCarrier {
             // What the distro outbox owes follows the propagation to its link.
             DistroOutboxRuntime.linkChanged()
         }
+        // The fetch owed to this node goes now that its carrier is set: once.
+        if carried != nil, owed.carrierSet(for: node), let fetch = owedFetch {
+            owedFetch = nil
+            print("[RfedPropagation] \(node.prefix(8)): carrier set; the LXMF fetch owed to it goes now")
+            Task { await fetch() }
+        }
         return carried != nil
     }
 
@@ -449,3 +588,42 @@ final class RfedPropagationCarrier {
         }
     }
 }
+
+// BEGIN OwedLxmfFetch
+
+/// The fetch from LXMF that a hello's run owes the node in use while its
+/// carrier is not set (RFed-spec-next RFed.md §8: LXMF's terms there come with
+/// the node's `lxmf.propagation` announce, the event RfedPropagationCarrier
+/// waits for). One owed at a time: it goes once, when the carrier is set for
+/// that node, and is dropped when the node in use changes or the stack stops.
+/// No timer and no retry (DESIGN_PRINCIPLES §3). Foundation only:
+/// tests/OwedLxmfFetchTests.swift runs it.
+nonisolated struct OwedLxmfFetch: Equatable {
+    /// The node the fetch is owed to (identity hex), nil for none.
+    private(set) var node: String?
+
+    /// Owe the fetch to `node`; one is owed, so a later one takes its place.
+    mutating func owe(_ node: String) {
+        self.node = node
+    }
+
+    /// The carrier is set for `node`: true when the fetch owed to it goes
+    /// now, after which none is owed.
+    mutating func carrierSet(for node: String) -> Bool {
+        guard self.node == node else { return false }
+        self.node = nil
+        return true
+    }
+
+    /// The node in use is `node` now: a fetch owed to another is dropped.
+    mutating func nodeInUse(_ node: String) {
+        if self.node != node { self.node = nil }
+    }
+
+    /// The stack stopped: what its runs owed goes with it.
+    mutating func drop() {
+        node = nil
+    }
+}
+
+// END OwedLxmfFetch

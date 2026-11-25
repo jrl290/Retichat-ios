@@ -525,6 +525,10 @@ final class ChatRepository: ObservableObject, MessageCallback, AnnounceCallback,
         // The alias, before any link to a node says its hello: the relays the
         // hello is compared with are under it (§6.1).
         RfedNotifyRegistrar.shared.loadAlias()
+        // The backup node (§7.3, RfedBackup): its run's state, the nodes heard
+        // for its choice, the /forget owed at a node given up; before home is
+        // linked, whose link it judges.
+        RfedBackup.shared.start(repository: self)
         configurePropagationStream()
 
         serviceRunning = true
@@ -669,6 +673,8 @@ final class ChatRepository: ObservableObject, MessageCallback, AnnounceCallback,
         ConnectionStateManager.shared.deregister()
         // The next stack sets rfed.link up again (its push handlers, with that stack's identity).
         RfedLink.shared.reset()
+        RfedBackup.shared.stackStopped()
+        RfedPropagationCarrier.shared.stackStopped()
         // The wake address goes with the stack; the next start loads the alias and hosts it again.
         RfedNotifyRegistrar.shared.stackStopped()
         NetworkMonitor.shared.onConnect = nil
@@ -959,7 +965,31 @@ final class ChatRepository: ObservableObject, MessageCallback, AnnounceCallback,
 
         // Not opened just to be pushed to over a slow route (RfedLink.holdsNoLink).
         guard !RfedLink.shared.holdsNoLink(nodeHex: identityHex) else { return }
+        // At a start the app links home, and that link is judged: one that
+        // cannot be made turns to the backup node (RfedBackup, RFed-spec-next
+        // RFed.md §7.3).
+        RfedBackup.shared.linkingHome()
         RfedLink.shared.ensure(nodeHex: identityHex)
+    }
+
+    /// The node in use changed (RfedBackup: the backup activated, or home
+    /// answering again): the router's LXMF propagation follows it, the
+    /// carrier first, so no link opens to its lxmf.propagation
+    /// (RFed-spec-next RFed.md §7.3: "LXMF (the carrier and /get)"; §8).
+    func followNodeInUse() {
+        guard let client = lxmfClient else { return }
+        // A fetch owed to the node no longer in use is dropped; the new one's run owes its own.
+        RfedPropagationCarrier.shared.nodeInUse(prefs.rfedNodeInUse)
+        RfedPropagationCarrier.shared.sync(nodeHex: prefs.rfedNodeInUse, client: client)
+        propManager.setUserConfiguredNode(prefs.effectiveLxmfPropagationHash)
+        if let nodeHash = propManager.currentNode() {
+            ffiQueue.async {
+                _ = client.setPropagationNode(nodeHash: nodeHash)
+            }
+        }
+        syncPropagationNodesToAppGroup()
+        // What the distro outbox owes follows the propagation to its link.
+        DistroOutboxRuntime.linkChanged()
     }
 
     /// Take `/lxmf/delivery` pushes. Once per process: the repository
@@ -1237,6 +1267,18 @@ final class ChatRepository: ObservableObject, MessageCallback, AnnounceCallback,
     func syncPropagationNode() async -> Bool {
         guard let client = lxmfClient else { return false }
         lastPollTime = Date()
+        // The node in use whose LXMF terms are still to be heard has no
+        // carrier yet (RFed-spec-next RFed.md §8): the fetch is owed to the
+        // carrier's setting, on the event of its lxmf.propagation announce,
+        // and goes then, once (RfedPropagationCarrier.owe). At the switch to
+        // the backup the hello's run comes before the backup's terms.
+        let inUse = prefs.rfedNodeInUse
+        if RfedPropagationCarrier.shared.awaitsTerms(nodeHex: inUse) {
+            RfedPropagationCarrier.shared.owe(nodeHex: inUse) { [weak self] in
+                _ = await self?.syncPropagationNode()
+            }
+            return false
+        }
         guard let nodeHash = propagationNodeForSync(client) else { return false }
         // RFed-spec/Link.md: with a node of protocol version 2 the sync goes
         // on its rfed.link, and its list, fetch and purge are three requests:

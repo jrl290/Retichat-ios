@@ -63,22 +63,27 @@ enum NSEChannelPull {
     /// Pull, save and unpack. Blocking: call from the NSE's own thread.
     /// `ownHash` is this device's lxmf.delivery hash: RFed fans a publish
     /// back to its sender, and the app never notifies its own echo.
-    static func run(channelHex: String, identityHandle: UInt64, ownHash: Data, deadline: Date) -> Result {
+    /// `via`: the backup node's route when the wake named it (RFed-spec-next
+    /// RFed.md §7.3): the backup holds the channels at home, and the pull goes
+    /// there, after its active hello.
+    static func run(channelHex: String, identityHandle: UInt64, ownHash: Data, deadline: Date,
+                    via backup: PendingNotification.DistroPullRoute? = nil) -> Result {
         var result = Result()
         let key = channelHex.lowercased()
         guard let entry = PendingNotification.readChannelPushDirectory()[key],
               let channel = NSEDistroPull.hexData(entry.channel), channel.count == 16,
-              let dest = NSEDistroPull.hexData(entry.pull), dest.count == 16 else {
+              let dest = NSEDistroPull.hexData(backup?.destination ?? entry.pull), dest.count == 16 else {
             result.unknownChannel = true
             return result
         }
         result.notify = entry.notify
         result.channelName = entry.name
         result.channelHex = key
+        let sources = backup?.sources ?? entry.sources
 
-        guard NSEDistroPull.ensurePath(to: dest, from: entry.sources.compactMap(NSEDistroPull.hexData),
+        guard NSEDistroPull.ensurePath(to: dest, from: sources.compactMap(NSEDistroPull.hexData),
                                        deadline: deadline, label: "rfed.link") else {
-            NSLog("[NSE-Channel] no path to rfed.link %@", String(entry.pull.prefix(8)))
+            NSLog("[NSE-Channel] no path to rfed.link %@", String((backup?.destination ?? entry.pull).prefix(8)))
             result.failed = true
             return result
         }

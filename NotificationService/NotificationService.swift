@@ -360,7 +360,8 @@ class NotificationService: UNNotificationServiceExtension {
         if let client = lxmfClient {
             if let channelHex, !channelHex.isEmpty {
                 channelPull = NSEChannelPull.run(channelHex: channelHex, identityHandle: client.identityHandle,
-                                                 ownHash: client.destHash, deadline: start.addingTimeInterval(20))
+                                                 ownHash: client.destHash, deadline: start.addingTimeInterval(20),
+                                                 via: Self.wakeViaBackup)
                 NSLog("[NSE] channel pull %@: unknown=%d pulled=%d shown=%d notify=%d failed=%d",
                       String(channelHex.prefix(8)), channelPull.unknownChannel ? 1 : 0, channelPull.pulled,
                       channelPull.shown.count, channelPull.notify ? 1 : 0, channelPull.failed ? 1 : 0)
@@ -369,13 +370,14 @@ class NotificationService: UNNotificationServiceExtension {
                 // the distro too while enough of the budget is left.
                 if start.addingTimeInterval(20).timeIntervalSinceNow > 8 {
                     distro = NSEDistroPull.run(identityHandle: client.identityHandle,
-                                               deadline: start.addingTimeInterval(20))
+                                               deadline: start.addingTimeInterval(20), via: Self.wakeViaBackup)
                     NSLog("[NSE] distro pull after the channel: noDistro=%d pulled=%d shown=%d failed=%d more=%d",
                           distro.noDistro ? 1 : 0, distro.pulled, distro.shown.count, distro.failed ? 1 : 0,
                           distro.morePending ? 1 : 0)
                 }
             } else {
-                distro = NSEDistroPull.run(identityHandle: client.identityHandle, deadline: start.addingTimeInterval(20))
+                distro = NSEDistroPull.run(identityHandle: client.identityHandle, deadline: start.addingTimeInterval(20),
+                                           via: Self.wakeViaBackup)
                 NSLog("[NSE] distro pull: noDistro=%d pulled=%d shown=%d failed=%d more=%d",
                       distro.noDistro ? 1 : 0, distro.pulled, distro.shown.count, distro.failed ? 1 : 0,
                       distro.morePending ? 1 : 0)
@@ -727,6 +729,7 @@ extension NotificationService {
     /// alias opens it. A wake that does not open, or that names no node this
     /// device uses, names no channel: the device acts on no such wake (§6.3).
     static func wakeChannel(_ userInfo: [AnyHashable: Any]) -> String? {
+        wakeViaBackup = nil
         guard let rfed = userInfo["rfed"] as? [String: Any], let wake64 = rfed["wake"] as? String,
               let encrypted = Data(base64Encoded: wake64), !encrypted.isEmpty else { return nil }
         let (key, status) = PendingNotification.readAliasKey()
@@ -739,12 +742,14 @@ extension NotificationService {
         }
         guard alias != 0 else { return nil }
         defer { _ = retichat_identity_destroy(alias) }
-        // The nodes this device uses: its home node (where its Distro pulls)
-        // and the nodes of its channels with push on.
+        // The nodes this device uses: its home node (where its Distro pulls),
+        // its backup node (§7.3) and the nodes of its channels with push on.
         var nodes: [Data] = []
         if let route = PendingNotification.readDistroPullRoute(), let home = NSEDistroPull.hexData(route.destination) {
             nodes.append(home)
         }
+        let backup = PendingNotification.readBackupRoute()
+        if let link = backup.flatMap({ NSEDistroPull.hexData($0.destination) }), !nodes.contains(link) { nodes.append(link) }
         for entry in PendingNotification.readChannelPushDirectory().values {
             if let node = NSEDistroPull.hexData(entry.pull), !nodes.contains(node) { nodes.append(node) }
         }
@@ -757,6 +762,16 @@ extension NotificationService {
             NSLog("[NSE] the wake names a node this device does not use: not acted on")
             return nil
         }
+        // A wake that names the backup node: its pulls go there, after an
+        // active hello (§7.3; RfedProtocol.helloThen says it).
+        if let backup, (wake["node"] as? String)?.lowercased() == backup.destination.lowercased() {
+            wakeViaBackup = backup
+        }
         return wake["channel"] as? String
     }
+
+    /// The backup node's route when the last wake opened (`wakeChannel`)
+    /// named it, nil otherwise: the pulls for that wake go there. One wake
+    /// at a time, as NSEDelivery's run.
+    nonisolated(unsafe) static var wakeViaBackup: PendingNotification.DistroPullRoute?
 }

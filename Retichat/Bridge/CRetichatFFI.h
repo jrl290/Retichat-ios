@@ -269,6 +269,9 @@ int32_t retichat_rfed_set_hello(const uint8_t *node_link, uint32_t len, uint8_t 
                                 retichat_rfed_json_cb callback, void *context);
 /// Each node whose lxmf.propagation announce is heard with LXMF's terms: its identity hash (hex) to `callback`. One for the process.
 int32_t retichat_rfed_on_propagation_heard(retichat_rfed_json_cb callback, void *context);
+/// Each node's rfed.link announce heard, a path response included, to `callback` as JSON
+/// {"node","link","name","version","backup","usable","hops"} (hops null: no path held). One for the process.
+int32_t retichat_rfed_on_node_heard(retichat_rfed_json_cb callback, void *context);
 /// The hello, then each request of `requests` (a JSON list), in turn on one link
 /// to `node_link` identified as `device`. BLOCKS up to `ceiling_secs`. JSON.
 char *retichat_rfed_hello_then(const uint8_t *node_link, uint32_t len, uint64_t device,

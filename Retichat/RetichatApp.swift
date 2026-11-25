@@ -106,10 +106,13 @@ class RetichatAppDelegate: NSObject, UIApplicationDelegate {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 guard let opened = note.userInfo?[MeshWake.payloadKey] as? String,
-                      let wake = MeshWake.parse(opened) else {
+                      var wake = MeshWake.parse(opened) else {
                     self.launchLog.notice("Mesh wake: not one this alias opens, ignored")
                     return
                 }
+                // A backup node chosen after the wake address was hosted is
+                // this device's too (RfedBackup, RFed-spec-next RFed.md §7.3).
+                if RfedBackup.shared.isBackup(link: wake.node) { wake.namesHome = true }
                 guard wake.namesHome else {
                     // RFed-spec-next RFed.md §6.3: a device acts only on a wake
                     // that names its home or backup node.
@@ -128,10 +131,10 @@ class RetichatAppDelegate: NSObject, UIApplicationDelegate {
                         return
                     }
                     self.launchLog.notice("Mesh wake from RFed for channel \(channelHex, privacy: .public), message \(message, privacy: .public): collecting")
-                    self.collector.request(why: "a wake for channel \(channelHex)")
+                    self.collector.request(why: "a wake for channel \(channelHex)", naming: wake.node)
                 } else {
                     self.launchLog.notice("Mesh wake from RFed for message \(message, privacy: .public): collecting")
-                    self.collector.request(why: "a wake for message \(message)")
+                    self.collector.request(why: "a wake for message \(message)", naming: wake.node)
                 }
             }
         }
@@ -214,6 +217,13 @@ class RetichatAppDelegate: NSObject, UIApplicationDelegate {
             self.repository.importNSEMessages()
             self.channelClient.importNSEBlobs()
 
+            // A wake naming the backup node links there, and at each wake the
+            // app links home, a link that cannot be made turning to the backup
+            // (RfedBackup, RFed-spec-next RFed.md §7.3). The wake opens with
+            // the alias while the stack runs; a start does the same by itself.
+            if self.repository.serviceRunning {
+                RfedBackup.shared.woken(link: RfedBackup.shared.wakeNode(userInfo))
+            }
             self.collectAfterWake(isActive: isActive)
 
             completionHandler(.newData)

@@ -204,12 +204,14 @@ func testStartUpSyncFollowsTheBinding() {
                   && !repository.contains("setBinder(owner: \"propagation\""),
               "no propagation stream open, and no binder for it")
         guard let ensure = sourceFragment(link, start: "func ensure(nodeHex: String) -> Data? {", end: "\n    }\n"),
-              let answered = sourceFragment(link, start: "private func helloAnswered(node: String, json: String) {", end: "\n    }\n"),
+              let answered = sourceFragment(link, start: "private func helloAnswered(node: String, json: String, active: Bool) {", end: "\n    }\n"),
               let run = sourceFragment(hello, start: "private func run(node: String, hello: [String: Any]) async {", end: "\n    }\n") else {
             check(false, "extracts the link's set-up, its hello's answer and the hello's run")
             return
         }
-        check(ensure.contains("RfedProtocol.setHello(nodeLink: dest, active: true, since: nil)"),
+        // Since stage 7 (backup) the hello is RfedBackup's for that node (RfedLink.applyHello).
+        check(ensure.contains("applyHello(node: node, dest: dest)")
+                  && link.contains("RfedProtocol.setHello(nodeLink: dest, active: hello.active, since: hello.since) { json in"),
               "every new link says the hello, so every new link syncs what waits")
         guard let distroAt = run.range(of: "await RfedDistroClient.shared.atHello("),
               let relaysAt = run.range(of: "await RfedNotifyRegistrar.shared.atHello("),

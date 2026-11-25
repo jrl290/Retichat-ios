@@ -303,11 +303,25 @@ final class RfedChannelClient: ObservableObject {
         }
     }
 
+    /// The same, at `nodeHex`: what the backup's hello lists when home is
+    /// back, or a node's given up before its `/forget` (§7.3).
+    func pullListed(channelHex: String, nodeHex: String) async {
+        guard let channel = liveChannel(channelHashHex: channelHex), channel.isSubscribed,
+              pullInFlight[Self.normalizedHex(channel.id)] != true else { return }
+        var pages = 0
+        while await pullDeferred(channel: channel, at: nodeHex) {
+            pages += 1
+            if pages >= Self.pushPullPages { break }
+        }
+    }
+
     /// §11.1: a channel on a node that announces an old version moves to
     /// this device's node, where the transition sync brings its posts
-    /// (§11.2; the plan's §5, "Their channels"). Its node is changed here
-    /// only, and the home node's hello subscribes it there.
-    func moveChannels(offOldNode nodeHex: String) {
+    /// (§11.2; the plan's §5, "Their channels"). So do the channels held at
+    /// the RFed node given up in Settings, before its /forget (§7.3;
+    /// SettingsView, as Android and the web). Its node is changed here only,
+    /// and the home node's hello subscribes it there.
+    func moveChannels(offOldNode nodeHex: String, why: String = "the old-version node") {
         let old = Self.normalizedHex(nodeHex)
         let home = Self.normalizedHex(UserPreferences.shared.effectiveRfedNodeIdentityHash)
         guard old != home else { return }
@@ -329,8 +343,9 @@ final class RfedChannelClient: ObservableObject {
                           isSubscribed: ch.isSubscribed, stampCost: ch.stampCost)
                 : ch
         }
-        print("[RfedChannel] \(moving.count) channel(s) on the old-version node \(old.prefix(8)) moved to this device's node \(home.prefix(8))")
+        print("[RfedChannel] \(moving.count) channel(s) on \(why) \(old.prefix(8)) moved to this device's node \(home.prefix(8))")
         reconfigureChannelStreams()
+        RfedBackup.shared.registrationsChanged()
         if let dest = RfedLink.destHash(nodeHex: home), RfedLink.shared.status(nodeHex: home) == 3 {
             // The link is up already: the hello again lists what is there now.
             _ = RfedProtocol.helloAgain(nodeLink: dest)
@@ -517,6 +532,8 @@ final class RfedChannelClient: ObservableObject {
 
         if let existing = channels.first(where: { $0.id == channelHashHex }) {
             reconfigureChannelStreams()
+            // The backup holds the same subscriptions (RfedBackup, RFed-spec-next RFed.md §7.3).
+            RfedBackup.shared.registrationsChanged()
             return existing
         }
 
@@ -526,6 +543,7 @@ final class RfedChannelClient: ObservableObject {
                               isSubscribed: true, stampCost: stampCost)
         channels.append(channel)
         reconfigureChannelStreams()
+        RfedBackup.shared.registrationsChanged()
         // The user's own join of a channel not in the list: recorded for RFed SPEC §17.12
         // rule 5 and, with a distro, owed to the other devices as a membership message.
         // A join of one already in the list (above) is no change. Applying a sibling's join
@@ -600,6 +618,8 @@ final class RfedChannelClient: ObservableObject {
         openedChannelStreamHashes.remove(Self.normalizedHex(channelHashHex))
         messages[channelHashHex] = nil
         reconfigureChannelStreams()
+        // The backup holds the same subscriptions: it is unsubscribed there too (RfedBackup, §7.3).
+        RfedBackup.shared.registrationsChanged()
         return true
     }
 
@@ -741,6 +761,7 @@ final class RfedChannelClient: ObservableObject {
                 }
             }
             reconfigureChannelStreams()
+            RfedBackup.shared.registrationsChanged()
             print("[RfedChannel] Subscribed to '\(channel.channelName)' joined on another device (stampCost=\(stampCost.map { "\($0)" } ?? "nil"))")
         } catch {
             print("[RfedChannel] Subscribing to '\(channel.channelName)', joined on another device, failed: \(error)")
@@ -798,6 +819,8 @@ final class RfedChannelClient: ObservableObject {
         UserPreferences.shared.enableChannelPush(channelHashHex)
         publishPushDirectory()
         setWakeFlag(channelHashHex: channelHashHex)
+        // The backup holds the wake flag too (RfedBackup, RFed-spec-next RFed.md §7.3).
+        RfedBackup.shared.registrationsChanged()
     }
 
     /// Disable push wakeups for a channel: saves the pref, and the channel's
@@ -806,6 +829,7 @@ final class RfedChannelClient: ObservableObject {
         UserPreferences.shared.disableChannelPush(channelHashHex)
         publishPushDirectory()
         setWakeFlag(channelHashHex: channelHashHex)
+        RfedBackup.shared.registrationsChanged()
     }
 
     /// Subscribing again with the push setting changes the wake flag at the
@@ -824,11 +848,14 @@ final class RfedChannelClient: ObservableObject {
     }
 
     /// What this device has subscribed at `nodeHex`, each channel with its wake
-    /// flag (its push setting), for the hello's differences (§3.2).
+    /// flag (its push setting), for the hello's differences (§3.2). The backup
+    /// node holds the channels at home as well (RFed-spec-next RFed.md §7.1).
     func registrations(nodeHex: String) -> [[Any]] {
         let node = Self.normalizedHex(nodeHex)
+        let backup = UserPreferences.shared.effectiveRfedBackupNodeIdentityHash
+        let mirrored = !node.isEmpty && node == backup ? Self.normalizedHex(UserPreferences.shared.effectiveRfedNodeIdentityHash) : nil
         return channels
-            .filter { $0.isSubscribed && Self.normalizedHex($0.rfedNodeHash) == node }
+            .filter { $0.isSubscribed && (Self.normalizedHex($0.rfedNodeHash) == node || Self.normalizedHex($0.rfedNodeHash) == mirrored) }
             .map { [Self.normalizedHex($0.id), UserPreferences.shared.isChannelPushEnabled($0.id)] }
     }
 
@@ -1337,8 +1364,16 @@ final class RfedChannelClient: ObservableObject {
     // otherwise (or on error — caller can retry the next page-load).
     @discardableResult
     func pullDeferred(channel: Channel) async -> Bool {
+        await pullDeferred(channel: channel, at: channel.rfedNodeHash)
+    }
+
+    /// `pullDeferred` at `nodeHex`: the channel's node (the backup in its
+    /// place while the backup is activated, RfedLink.serving), or the node a
+    /// pull names (RfedHello.pullWaiting).
+    @discardableResult
+    func pullDeferred(channel: Channel, at nodeHex: String) async -> Bool {
         let channelKey = Self.normalizedHex(channel.id)
-        let nodeKey = channel.rfedNodeHash
+        let nodeKey = nodeHex
         await MainActor.run { self.pullInFlight[channelKey] = true }
 
         guard canIssueRfedOperations else {

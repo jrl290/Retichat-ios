@@ -73,6 +73,9 @@ final class UserPreferences {
         static let lxmfPropagationHash = "lxmf_propagation_hash"
         static let rfedNodeIdentityHash = "rfed_node_identity_hash"
         static let rfedLxmfPropOverride = "rfed_lxmf_prop_override"
+        static let rfedBackupOn = "rfed_backup_on"
+        static let rfedBackupNodeIdentityHash = "rfed_backup_node_identity_hash"
+        static let rfedBackupKept = "rfed_backup_kept"
         static let filterStrangers = "filter_strangers"
         static let mutedChatIds = "muted_chat_ids"
         static let channelNotificationsOn = "channel_notifications_on"
@@ -288,9 +291,10 @@ final class UserPreferences {
     /// the Settings override says, or "" when it cannot be derived. The one node the distro
     /// sync proof goes to: its three-element upload is for RFed alone, and any other node, an
     /// override among them, gets LXMF's two (RFed SPEC §17.13; DISTRO-SYNC-PROOF-DESIGN.md
-    /// §5.4).
+    /// §5.4). The node in use is the backup node while the backup is activated
+    /// (RFed-spec-next RFed.md §7.3: LXMF goes to the node this device is linked to).
     var rfedDerivedLxmfPropagationHash: String {
-        Self.rnsDestHash(identityHashHex: effectiveRfedNodeIdentityHash,
+        Self.rnsDestHash(identityHashHex: rfedNodeInUse,
                          app: "lxmf", aspects: ["propagation"]) ?? ""
     }
 
@@ -315,6 +319,79 @@ final class UserPreferences {
     var rfedLxmfPropOverride: String {
         get { defaults.string(forKey: Keys.rfedLxmfPropOverride) ?? "" }
         set { defaults.set(newValue, forKey: Keys.rfedLxmfPropOverride) }
+    }
+
+    // MARK: - The backup node (RFed-spec-next RFed.md §7; app-links APPS-NEW-PROTOCOL-PLAN.md §7)
+
+    /// Settings' "Backup Node" switch: on by default (§7: "Backup is on by
+    /// default at both ends"). Off, the device registers at no second node.
+    var rfedBackupOn: Bool {
+        get { Self.rfedBackupOn(defaults) }
+        set { defaults.set(newValue, forKey: Keys.rfedBackupOn) }
+    }
+
+    /// The saved switch; true when it was never set.
+    static func rfedBackupOn(_ defaults: UserDefaults) -> Bool {
+        defaults.object(forKey: Keys.rfedBackupOn) != nil ? defaults.bool(forKey: Keys.rfedBackupOn) : true
+    }
+
+    /// Settings' "Backup RFed Node": the backup node the user chose, 32 hex;
+    /// "" leaves the choice to the app (`RfedBackupKept.automatic`).
+    var rfedBackupNodeIdentityHash: String {
+        get { defaults.string(forKey: Keys.rfedBackupNodeIdentityHash) ?? "" }
+        set { defaults.set(Self.normalizedHex(newValue), forKey: Keys.rfedBackupNodeIdentityHash) }
+    }
+
+    /// What the app keeps of its backup across restarts (RfedBackup).
+    var rfedBackupKept: RfedBackupKept {
+        get {
+            guard let data = defaults.data(forKey: Keys.rfedBackupKept),
+                  let kept = try? JSONDecoder().decode(RfedBackupKept.self, from: data) else { return RfedBackupKept() }
+            return kept
+        }
+        set { defaults.set(try? JSONEncoder().encode(newValue), forKey: Keys.rfedBackupKept) }
+    }
+
+    /// The backup node in use as backup: the user's choice, else the
+    /// automatic one; never the home node; "" while backup is off or none is
+    /// known (§7.3).
+    var effectiveRfedBackupNodeIdentityHash: String {
+        Self.backupNode(on: rfedBackupOn, chosen: rfedBackupNodeIdentityHash,
+                        automatic: rfedBackupKept.automatic, home: effectiveRfedNodeIdentityHash)
+    }
+
+    /// The backup node serves this device in this run (RfedBackup): its home
+    /// node was found down at a start or a wake, or a wake named the backup.
+    /// Not kept: each start links home first (RFed-spec-next RFed.md §7.3).
+    var rfedBackupServing = false
+
+    /// The node this device is served by: its backup node while the backup
+    /// serves, else its home node (§7.3). Posts, Distro Sync, registrations,
+    /// LXMF and the wakes go there.
+    var rfedNodeInUse: String {
+        Self.nodeInUse(home: effectiveRfedNodeIdentityHash, backup: effectiveRfedBackupNodeIdentityHash,
+                       serving: rfedBackupServing)
+    }
+
+    /// The backup node (`effectiveRfedBackupNodeIdentityHash`), from what it
+    /// is made of: the user's choice when it is one, else the automatic one,
+    /// never `home`, none while `on` is false.
+    nonisolated static func backupNode(on: Bool, chosen: String, automatic: String, home: String) -> String {
+        guard on else { return "" }
+        let normal = { (hex: String) in hex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        let home = normal(home)
+        for candidate in [normal(chosen), normal(automatic)]
+            where candidate.count == 32 && candidate.allSatisfy(\.isHexDigit) && candidate != home {
+            return candidate
+        }
+        return ""
+    }
+
+    /// The node in use (`rfedNodeInUse`): `backup` while it is known and
+    /// `serving`, else `home`.
+    nonisolated static func nodeInUse(home: String, backup: String, serving: Bool) -> String {
+        let normal = { (hex: String) in hex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        return serving && !normal(backup).isEmpty ? normal(backup) : normal(home)
     }
 
     /// When true, incoming messages from senders not in the contact allowlist
@@ -572,4 +649,67 @@ extension UserPreferences {
     nonisolated static func knownDistroContacts() -> [String] {
         (UserDefaults.standard.stringArray(forKey: distroContactsKey) ?? []).map { $0.lowercased() }
     }
+}
+
+// MARK: - What the app keeps of its backup (RFed-spec-next RFed.md §7.3)
+
+/// This device's registrations as its backup node is to hold them: the home
+/// node's lists (§3.2, lists 1 to 3), the channels with their wake flags, the
+/// Distro, the relays. What was last brought to the backup is kept in this form.
+nonisolated struct RfedBackupLists: Codable, Equatable, Sendable {
+    /// Channel hash → its wake flag.
+    var channels: [String: Bool] = [:]
+    /// Distro Addresses, sorted.
+    var distros: [String] = []
+    /// "wake address/bridge", "-" for no bridge, sorted.
+    var relays: [String] = []
+
+    init(channels: [String: Bool] = [:], distros: [String] = [], relays: [String] = []) {
+        self.channels = channels
+        self.distros = distros.sorted()
+        self.relays = relays.sorted()
+    }
+
+    /// From the forms the hello's differences take (RfedHello): channels
+    /// `[hex, wake]`, relays `[wake address, bridge or NSNull]`.
+    init(channelRows: [[Any]], distros: [String], relayRows: [[Any]]) {
+        var channels: [String: Bool] = [:]
+        for row in channelRows where row.count == 2 {
+            if let hex = row[0] as? String { channels[hex.lowercased()] = row[1] as? Bool ?? false }
+        }
+        let relays = relayRows.compactMap { row -> String? in
+            guard row.count == 2, let wake = row[0] as? String else { return nil }
+            return wake.lowercased() + "/" + ((row[1] as? String)?.lowercased() ?? "-")
+        }
+        self.init(channels: channels, distros: distros.map { $0.lowercased() }, relays: relays)
+    }
+}
+
+/// What the app keeps of its backup across restarts (app-links
+/// APPS-NEW-PROTOCOL-PLAN.md §7, stage 7), beside Settings' switch and the
+/// user's choice. RfedBackup reads and writes it.
+nonisolated struct RfedBackupKept: Codable, Equatable, Sendable {
+    /// The automatic choice of a backup node, once made; "" none.
+    var automatic = ""
+    /// The backup's registration is active (§7.1), as far as the hellos this
+    /// device said there go: from an active hello said there until a silent
+    /// one is accepted there with no other hello to it in flight after it.
+    var activated = false
+    /// An active hello was accepted at the backup since its registration was
+    /// last silent: hellos there carry no `since` (§3.2, "nil at any other time").
+    var activationAnswered = false
+    /// What waits at the backup is still to be pulled: its registration was
+    /// active, and the pull after its silent hello has not run (§7.3, "Back").
+    var backOwed = false
+    /// When the device last heard from its home node, an answer or a push on
+    /// its link there: seconds since 1970, 0 when it never has.
+    var homeHeardAt: Double = 0
+    /// What was last brought to the backup, the node it was brought to, and
+    /// the time of that hello.
+    var brought: RfedBackupLists? = nil
+    var broughtTo = ""
+    var broughtAt: Double = 0
+    /// The nodes given up whose `/forget` is still to go, each with whether
+    /// its hello there is active (§7.3: "active or silent as it was there").
+    var givenUp: [String: Bool] = [:]
 }

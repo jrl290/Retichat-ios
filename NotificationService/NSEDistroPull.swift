@@ -67,14 +67,17 @@ enum NSEDistroPull {
     /// `deadline` bounds the link requests: each round must begin within what
     /// is left of it (never more than 10 s) and ends by it, even while a big
     /// page is still arriving. That page stays on RFed for the app's pull.
-    static func run(identityHandle: UInt64, deadline: Date) -> Result {
+    /// `via`: the backup node's route when the wake named it (RFed-spec-next
+    /// RFed.md §7.3): the pull goes there, after its active hello.
+    static func run(identityHandle: UInt64, deadline: Date, via backup: PendingNotification.DistroPullRoute? = nil) -> Result {
         var result = Result()
         guard let key = PendingNotification.readSharedDistroKey(),
-              let route = PendingNotification.readDistroPullRoute(),
-              let dest = hexData(route.destination), dest.count == 16 else {
+              let home = PendingNotification.readDistroPullRoute(),
+              let dest = hexData((backup ?? home).destination), dest.count == 16 else {
             result.noDistro = true
             return result
         }
+        let route = backup ?? home
         let distroHandle = key.withUnsafeBytes { raw -> UInt64 in
             retichat_identity_from_bytes(raw.baseAddress?.assumingMemoryBound(to: UInt8.self), UInt32(key.count))
         }

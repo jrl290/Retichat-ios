@@ -23,6 +23,12 @@
 //  its stack (`ready`): with the list still empty, the answer would read as
 //  "unsubscribe them all".
 //
+//  The backup node holds the home node's lists (RFed-spec-next RFed.md
+//  §7.1). While the backup is activated its hello is followed by the whole
+//  run, as home's; its silent hello, and a node given up, are RfedBackup's
+//  (`takes`): the differences alone (`bringInStep`), or what waits pulled
+//  (`pullWaiting`), and the link closed.
+//
 
 import Foundation
 
@@ -71,6 +77,7 @@ final class RfedHello {
             return
         }
         running.insert(node)
+        RfedBackup.shared.runStarted(node: node)
         Task {
             var next: [String: Any]? = answer
             while let hello = next {
@@ -79,6 +86,9 @@ final class RfedHello {
             }
             running.remove(node)
             for waiter in runEnded.removeValue(forKey: node) ?? [] { waiter.resume() }
+            // After the run that follows a hello at home, the backup is
+            // brought in step when due (RfedBackup, §7.3).
+            RfedBackup.shared.runEnded(node: node)
         }
     }
 
@@ -88,21 +98,23 @@ final class RfedHello {
     /// RFed holds (RfedCollect, on a wake or at the 6-hour check).
     func collect(nodeHex: String) async {
         let node = RfedLink.normal(nodeHex)
-        guard let dest = RfedLink.destHash(nodeHex: node) else { return }
+        guard RfedLink.destHash(nodeHex: node) != nil else { return }
         await withCheckedContinuation { (ended: CheckedContinuation<Void, Never>) in
             runEnded[node, default: []].append(ended)
             RfedLink.shared.setStatusListener(nodeHex: node, owner: "collect") { [weak self] status in
-                guard status == 0, let self, !self.running.contains(node) else { return }
+                // Closed (none), or down (a link that never came up, or whose
+                // hello went unanswered or was refused): its run never comes.
+                guard status == 0 || status == 4, let self, !self.running.contains(node) else { return }
                 RfedLink.shared.setStatusListener(nodeHex: node, owner: "collect", nil)
                 for waiter in self.runEnded.removeValue(forKey: node) ?? [] { waiter.resume() }
             }
+            // The hello on the link up, or on one opened for it: this node's
+            // own link, even home's while the backup serves in its place.
             if running.contains(node) {
                 // The run under way may have pulled before this was asked:
                 // the hello again brings what came since.
-                _ = RfedProtocol.helloAgain(nodeLink: dest)
-            } else if RfedLink.shared.status(nodeHex: node) == 3 {
-                if !RfedProtocol.helloAgain(nodeLink: dest) { self.done(node) }
-            } else if RfedLink.shared.ensure(nodeHex: node) == nil {
+                _ = RfedLink.shared.sayHello(nodeHex: node)
+            } else if RfedLink.shared.sayHello(nodeHex: node) == .notSaid {
                 self.done(node)
             }
         }
@@ -116,10 +128,16 @@ final class RfedHello {
     // MARK: - One run
 
     private func run(node: String, hello: [String: Any]) async {
-        let home = node == RfedLink.normal(UserPreferences.shared.effectiveRfedNodeIdentityHash)
+        // The backup's silent hello, and a node given up, are RfedBackup's (§7.3).
+        if RfedBackup.shared.takes(node: node) {
+            await RfedBackup.shared.answered(node: node, hello: hello)
+            return
+        }
+        // Home's lists: at home, and at the backup while it is activated in home's place (§7.1).
+        let home = RfedBackup.shared.holdsHomeLists(node)
         guard let first = after(node: node, home: home, hello: hello) else { return }
         let slow = RfedLink.shared.holdsNoLink(nodeHex: node)
-        print("[RfedHello] \(node.prefix(8))\(home ? " (home)" : ""): \(first.summary)")
+        print("[RfedHello] \(node.prefix(8))\(home ? (RfedBackup.shared.isBackup(node) ? " (backup, in use)" : " (home)") : ""): \(first.summary)")
 
         // 1. The Distro: its registration and announce (§5.1, §5.2), then
         //    its queue (§5.4), before any channel.
@@ -170,6 +188,65 @@ final class RfedHello {
             return nil
         }
         return After(differences)
+    }
+
+    // MARK: - At the backup node, and at a node given up (RfedBackup)
+
+    /// The Distro Addresses the hello's list 2 gives, with "the node holds
+    /// this Distro's announce".
+    private func listedDistros(_ hello: [String: Any]) -> [String: Bool] {
+        Dictionary((hello["distros"] as? [[Any]] ?? []).compactMap { row -> (String, Bool)? in
+            guard row.count == 2, let hex = row[0] as? String else { return nil }
+            return (hex.lowercased(), row[1] as? Bool ?? false)
+        }, uniquingKeysWith: { a, _ in a })
+    }
+
+    /// The backup node brought in step with this device's registrations at
+    /// home (RFed-spec-next RFed.md §7.3): the differences its hello's answer
+    /// shows, in James's order (the Distro and its announce by §5.2's rules,
+    /// the relays, the channels with their wake flags), and nothing pulled.
+    /// True when each one was taken.
+    func bringInStep(node: String, hello: [String: Any]) async -> Bool {
+        guard let first = after(node: node, home: true, hello: hello) else { return false }
+        print("[RfedHello] \(node.prefix(8)) (backup): \(first.summary); nothing pulled")
+        var ok = await RfedDistroClient.shared.atHello(node: node, listed: listedDistros(hello),
+                                                         unregister: first.unregisterDistros)
+        ok = await RfedNotifyRegistrar.shared.atHello(node: node, register: first.registerRelays,
+                                                      unregister: first.unregisterRelays) && ok
+        guard let channels else { return false }
+        for channel in first.unsubscribe {
+            ok = await channels.unsubscribeListed(channelHex: channel, nodeHex: node) && ok
+        }
+        for (channel, wake) in first.subscribe {
+            ok = await channels.subscribeListed(channelHex: channel, wake: wake, nodeHex: node) && ok
+        }
+        return ok
+    }
+
+    /// What the hello's answer at `node` lists as waiting (§3.2, list 4),
+    /// pulled there, the Distro's queue first: the backup's when home is
+    /// back, a node's given up before its `/forget` (§7.3). No differences
+    /// are sent, and no LXMF is fetched.
+    func pullWaiting(node: String, hello: [String: Any]) async {
+        guard let first = after(node: node, home: true, hello: hello) else { return }
+        print("[RfedHello] \(node.prefix(8)): pull what waits\(first.pullDistros ? ", the Distros" : ""), \(first.pullChannels.count) channel(s)")
+        if first.pullDistros {
+            let pulled = await RfedDistroClient.shared.pull(nodeHex: node)
+            await RfedDistroClient.ingested()
+            print("[RfedHello] \(node.prefix(8)): \(pulled) Distro message(s) pulled")
+        }
+        guard let channels else { return }
+        for channel in first.pullChannels {
+            await channels.pullListed(channelHex: channel, nodeHex: node)
+        }
+    }
+
+    /// This device's registrations as the backup node is to hold them: its
+    /// channels at home (and any at the backup itself), the Distro, the relays.
+    func ownLists(backup: String) -> RfedBackupLists {
+        RfedBackupLists(channelRows: channels?.registrations(nodeHex: backup) ?? [],
+                        distros: DistroManager.shared.deliveryHashHex.map { [$0] } ?? [],
+                        relayRows: RfedNotifyRegistrar.shared.relays())
     }
 
     /// What a device sends after a hello, as app-links reckons it.

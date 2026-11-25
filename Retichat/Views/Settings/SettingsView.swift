@@ -96,7 +96,7 @@ struct SettingsView: View {
                     Button("Apply") {
                         applySettings()
                     }
-                    .disabled(!vm.hasChanges)
+                    .disabled(!vm.hasChanges || vm.backupEntryProblem != nil)
                 }
             }
             .alert("Unsaved Changes", isPresented: $showRevertAlert) {
@@ -169,6 +169,7 @@ struct SettingsView: View {
         // Compared as the nodes in use: the field shows the default when none
         // is saved, which is not a change.
         let oldRfedIdentityHash = UserPreferences.shared.effectiveRfedNodeIdentityHash
+        let oldBackup = UserPreferences.shared.effectiveRfedBackupNodeIdentityHash
         let newRfedIdentityHash = UserPreferences.normalizedHex(vm.rfedNodeIdentityHash)
         let rfedNodeChanged = (newRfedIdentityHash.isEmpty
             ? UserPreferences.defaultRfedNodeIdentityHash : newRfedIdentityHash) != oldRfedIdentityHash
@@ -178,6 +179,7 @@ struct SettingsView: View {
         let announceChanged = UserPreferences.shared.announceDisplayName
             != (LxmfClient.cleanDisplayName(vm.announceDisplayName, announce: true) ?? "")
         let needsRestart = vm.needsRestart
+        let backupChanged = vm.backupChanged
 
         // Persist all settings to UserDefaults.
         vm.apply()
@@ -190,15 +192,21 @@ struct SettingsView: View {
             repository.applyDisplayNames(announceChanged: announceChanged)
         }
 
-        // If the rfed node changed and the service is running, best-effort
-        // deregister from the old node before restarting (which will re-register
-        // with the new node automatically via registerRfedNotify()).
-        if rfedNodeChanged,
-           let client = repository.lxmfClient {
-            RfedNotifyRegistrar.shared.deregisterFrom(
-                oldRfedIdentityHashHex: oldRfedIdentityHash,
-                identityHandle: client.identityHandle
-            )
+        // A node given up (another RFed node or backup node, backup switched
+        // off): its hello, what waits there pulled, then /forget
+        // (RFed-spec-next RFed.md §7.3; RfedBackup). Now when the stack runs
+        // on; after its restart when the RFed node changed, which the new
+        // stack's start does. The new node's hello registers there.
+        if rfedNodeChanged {
+            // The channels held at the old RFed node move to the new one
+            // first, as on Android and the web: the old node's /forget then
+            // ends nothing this device still wants there, and it gets no
+            // hello again.
+            channelClient.moveChannels(offOldNode: oldRfedIdentityHash, why: "the RFed node given up")
+        }
+        if rfedNodeChanged || backupChanged {
+            RfedBackup.shared.settingsApplied(oldHome: oldRfedIdentityHash, oldBackup: oldBackup,
+                                              stackRunning: repository.serviceRunning && !needsRestart)
         }
 
         guard needsRestart, repository.serviceRunning else { return }
@@ -353,7 +361,56 @@ struct SettingsView: View {
                 Text("Enter the RFed Node's public identity hash. Notify, channel, delivery, distro and LXMF propagation hashes are derived automatically. Leave the propagation field empty to use the derived address, or enter a different one to override it. Changes take effect on next service restart.")
                     .font(.caption)
                     .foregroundColor(.retichatOnSurfaceVariant)
+
+                backupNodeSettings
             }
+        }
+    }
+
+    /// The backup node (RFed-spec-next RFed.md §7.3): a second RFed node that
+    /// keeps the same registrations and serves this device while its RFed
+    /// node cannot be reached. On by default; the node is chosen by the app
+    /// unless one is entered.
+    @ViewBuilder
+    private var backupNodeSettings: some View {
+        Toggle(isOn: $vm.rfedBackupOn) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Backup Node")
+                    .foregroundColor(.retichatOnSurface)
+                Text("A second RFed node keeps your channels, Distro and notifications, and serves you while your RFed node cannot be reached")
+                    .font(.caption)
+                    .foregroundColor(.retichatOnSurfaceVariant)
+            }
+        }
+        .tint(.retichatPrimary)
+
+        if vm.rfedBackupOn {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Backup RFed Node")
+                    .font(.caption)
+                    .foregroundColor(.retichatOnSurfaceVariant)
+                TextField(vm.backupPlaceholder, text: $vm.rfedBackupNodeIdentityHash)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundColor(.retichatOnSurface)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .padding(10)
+                    .glassBackground(cornerRadius: 8)
+                if let problem = vm.backupEntryProblem {
+                    Text(problem)
+                        .font(.caption2)
+                        .foregroundColor(.red)
+                }
+                Text("Leave it empty and Retichat chooses the nearest node that takes backups.")
+                    .font(.caption2)
+                    .foregroundColor(.retichatOnSurfaceVariant)
+            }
+        }
+
+        if let inUse = vm.nodeInUseLine {
+            Text(inUse)
+                .font(.caption)
+                .foregroundColor(.orange)
         }
     }
 

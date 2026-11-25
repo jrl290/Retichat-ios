@@ -567,8 +567,10 @@ func anAcceptedHelloPullsWhatRfedHeldBack() {
     check(!repository.contains("sendPropagationStreamOpen") && !repository.contains("/propagation/stream/open"),
           "no propagation stream open")
     let ensure = body(link, "func ensure(nodeHex: String) -> Data? {", "/// The link's status")
-    check(ensure.contains("RfedProtocol.setHello(nodeLink: dest, active: true, since: nil) { json in")
-            && ensure.contains("RfedLink.shared.helloAnswered(node: node, json: json)"),
+    // Since stage 7 (backup, RFed-spec-next RFed.md §7.3) the hello is as RfedBackup wants it at
+    // that node: silent at the backup while it is not activated (RfedLink.applyHello).
+    check(ensure.contains("RfedProtocol.setHello(nodeLink: dest, active: hello.active, since: hello.since) { json in")
+            && ensure.contains("RfedLink.shared.helloAnswered(node: node, json: json, active: active)"),
           "each new link says the hello, and its accepted answer is followed")
     let run = body(hello, "private func run(node: String, hello: [String: Any]) async {", "/// The differences between")
     check(before(run, "if first.pullDistros {", "await RfedDistroClient.shared.pull()")

@@ -73,7 +73,10 @@ check(!link.contains("\"/delivery\"") && !channel.contains("\"/channel/stream/op
       "no old push name, no stream open, no announced protocol version asked")
 check(ensureBody.contains("guard !Self.announcesOldVersion(nodeHex: node) else {\n            oldVersion(node: node)\n            return nil"),
       "a node that announces an old version is not used (§11.1)")
-check(ensureBody.contains("RfedProtocol.setHello(nodeLink: dest, active: true, since: nil)"),
+// Since stage 7 (backup, §7.3) the hello is as RfedBackup wants it at that node:
+// active, or silent at the backup node while the backup is not activated.
+check(ensureBody.contains("applyHello(node: node, dest: dest)")
+          && link.contains("RfedProtocol.setHello(nodeLink: dest, active: hello.active, since: hello.since) { json in"),
       "each new link says the hello (§3.1)")
 
 // 2. LXMF propagation on rfed.link.
@@ -102,7 +105,7 @@ check(sync.contains("_ = RetichatBridge.shared.transportRequestPath(destHash: pr
       "until LXMF's terms are heard no carrier is set: the path is asked for, and the announce's arrival sets it")
 check(!link.contains("rfedCarrierRequest") && !link.contains("RfedPropagationCarrier.complete("),
       "no Swift carrier callback: the carrier's requests are app-links'")
-check(sync.contains("guard node == RfedLink.normal(UserPreferences.shared.effectiveRfedNodeIdentityHash),"),
+check(sync.contains("guard node == RfedLink.normal(UserPreferences.shared.rfedNodeInUse),"),
       "only the node this device propagates through decides the carrier, never a channel's node")
 let polling = repository.components(separatedBy: "private func startPropagationPolling() {").dropFirst().first?
     .components(separatedBy: "\n    }\n").first ?? ""

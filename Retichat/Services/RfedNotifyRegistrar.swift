@@ -22,7 +22,9 @@
 //      a mesh radio set up (§6.5; MeshWake.swift).
 //
 //  The node's hello lists the rows it holds, and RfedHello sends only the
-//  differences (`relays`, `atHello`).
+//  differences (`relays`, `atHello`). The backup node holds the same relays
+//  (§6.2, §7.3): its in-step run sends them there (RfedBackup), and a wake
+//  that names it is acted on as one that names home.
 //
 //  Once, at the first start after the move, the old-version node this device
 //  used is asked in today's form to forget the device's wake registrations
@@ -131,34 +133,43 @@ final class RfedNotifyRegistrar {
         return bridge
     }
 
-    /// What the home node's hello says of the relays, brought in step: each
-    /// row it has lost registered (`/notify/register` [alias key, bridge]),
-    /// each it holds that this device no longer has removed
-    /// (`/notify/unregister` [wake address, bridge]).
+    /// What the hello of the home node, or of the backup node (§7.3), says of
+    /// the relays, brought in step: each row it has lost registered
+    /// (`/notify/register` [alias key, bridge]), each it holds that this
+    /// device no longer has removed (`/notify/unregister` [wake address,
+    /// bridge]). False when one was not taken.
     @MainActor
-    func atHello(node: String, register: [(String, String?)], unregister: [(String, String?)]) async {
+    @discardableResult
+    func atHello(node: String, register: [(String, String?)], unregister: [(String, String?)]) async -> Bool {
+        var all = true
         for (wake, bridge) in unregister {
             let data = RfedProtocol.request(["path": "/notify/unregister", "wake_address": wake,
                                              "bridge": bridge ?? NSNull()])
             let ok = await send(node: node, path: "/notify/unregister", data)
             print("[RfedNotify] relay \(wake.prefix(8)) via \(bridge?.prefix(8) ?? "none"): \(ok ? "removed" : "not removed")")
+            all = all && ok
         }
         for (wake, bridge) in register {
             _ = wake
-            await registerRelay(node: node, bridge: bridge.flatMap { Data(hexString: $0) })
+            if !(await registerRelay(node: node, bridge: bridge.flatMap { Data(hexString: $0) })) { all = false }
         }
+        return all
     }
 
+    /// True when the node took it, or it was taken in this run already.
     @MainActor
-    private func registerRelay(node: String, bridge: Data?) async {
-        let key = "\(node)/\(bridge?.hexString ?? "-")"
-        guard aliasHandle != 0, relaysSent.insert(key).inserted,
-              let aliasKey = self.bridge.identityPublicKey(handle: aliasHandle) else { return }
+    @discardableResult
+    private func registerRelay(node: String, bridge: Data?) async -> Bool {
+        // Keyed by the node the request goes to: the backup's in home's place while it is activated.
+        let key = "\(RfedLink.serving(node))/\(bridge?.hexString ?? "-")"
+        guard aliasHandle != 0, let aliasKey = self.bridge.identityPublicKey(handle: aliasHandle) else { return false }
+        guard relaysSent.insert(key).inserted else { return true }
         let data = RfedProtocol.request(["path": "/notify/register", "alias_key": aliasKey.hexString,
                                          "bridge": bridge.map { $0.hexString } ?? NSNull()])
         let ok = await send(node: node, path: "/notify/register", data)
         if !ok { relaysSent.remove(key) }
-        print("[RfedNotify] relay via \(bridge.map { String($0.hexString.prefix(8)) } ?? "none"): \(ok ? "registered" : "not registered")")
+        print("[RfedNotify] relay via \(bridge.map { String($0.hexString.prefix(8)) } ?? "none") at \(node.prefix(8)): \(ok ? "registered" : "not registered")")
+        return ok
     }
 
     @MainActor
@@ -176,13 +187,18 @@ final class RfedNotifyRegistrar {
     @MainActor
     func tokenRegistered(at bridge: Data) {
         tokenAtBridge = bridge
-        let node = RfedLink.normal(prefs.effectiveRfedNodeIdentityHash)
+        // The node that serves this device: the backup in home's place while it is activated.
+        let node = RfedLink.serving(prefs.effectiveRfedNodeIdentityHash)
         guard let hello = RfedLink.shared.hellos[node], let wake = wakeAddress?.hexString else { return }
         let listed = (hello["relays"] as? [[Any]] ?? []).contains { row in
             row.count == 2 && (row[0] as? String) == wake && (row[1] as? String) == bridge.hexString
         }
         guard !listed else { return }
-        Task { await registerRelay(node: node, bridge: bridge) }
+        Task {
+            await registerRelay(node: node, bridge: bridge)
+            // The backup holds the same relays (RfedBackup, RFed-spec-next RFed.md §7.3).
+            RfedBackup.shared.registrationsChanged()
+        }
     }
 
     // MARK: - The own wake address (§6.5, MeshWake.swift)
@@ -196,7 +212,11 @@ final class RfedNotifyRegistrar {
     @MainActor
     func hostWake() {
         guard hostedWake == nil, aliasHandle != 0 else { return }
-        let home = [UserPreferences.shared.effectiveRfedNodeIdentityHash].compactMap { RfedLink.destHash(nodeHex: $0) }
+        // The nodes a wake may name (§6.3): home and the backup (§7.3). A
+        // backup chosen later in this run is told apart in the app
+        // (RfedBackup.isBackup(link:)).
+        let home = [UserPreferences.shared.effectiveRfedNodeIdentityHash, UserPreferences.shared.effectiveRfedBackupNodeIdentityHash]
+            .filter { !$0.isEmpty }.compactMap { RfedLink.destHash(nodeHex: $0) }
         guard RfedProtocol.hostWake(alias: aliasHandle, home: home, { json in
             NotificationCenter.default.post(name: MeshWake.received, object: nil, userInfo: [MeshWake.payloadKey: json])
         }) else {
@@ -211,27 +231,32 @@ final class RfedNotifyRegistrar {
             print("[MeshWake] wake address announced on \(went) interface(s)")
         }
         print("[MeshWake] wake address \(hostedWake?.hexString.prefix(8) ?? "?") hosted")
-        let node = RfedLink.normal(prefs.effectiveRfedNodeIdentityHash)
+        let node = RfedLink.serving(prefs.effectiveRfedNodeIdentityHash)
         if let hello = RfedLink.shared.hellos[node], let wake = hostedWake?.hexString {
             let listed = (hello["relays"] as? [[Any]] ?? []).contains { row in
                 row.count == 2 && (row[0] as? String) == wake && row[1] is NSNull
             }
             if !listed { Task { await registerRelay(node: node, bridge: nil) } }
         }
+        // The backup holds the same relays (RfedBackup, §7.3).
+        RfedBackup.shared.registrationsChanged()
     }
 
     // MARK: - Leaving a node
 
-    /// The user chose another node in Settings: the one given up is told to
-    /// forget this device (`/forget`, §3.6). The next start registers at the
-    /// new one by its hello.
-    func deregisterFrom(oldRfedIdentityHashHex: String, identityHandle: UInt64) {
+    /// A node given up (another home or backup chosen, backup switched off,
+    /// `no_backup`) is told to forget this device (`/forget`, §3.6), after its
+    /// hello and the pull of what waits there, or in place of a refused hello
+    /// (RfedBackup, §7.3). True when it answered [true].
+    @MainActor
+    func deregisterFrom(oldRfedIdentityHashHex: String) async -> Bool {
         let node = RfedLink.normal(oldRfedIdentityHashHex)
-        guard RfedLink.destHash(nodeHex: node) != nil, let data = RfedProtocol.request(["path": "/forget"]) else { return }
-        Task { @MainActor in
-            let ok = await self.send(node: node, path: "/forget", data)
-            print("[RfedNotify] /forget at the node given up \(node.prefix(8)): \(ok ? "forgotten" : "not answered true")")
-        }
+        guard RfedLink.destHash(nodeHex: node) != nil, let data = RfedProtocol.request(["path": "/forget"]) else { return false }
+        let ok = await send(node: node, path: "/forget", data)
+        print("[RfedNotify] /forget at the node given up \(node.prefix(8)): \(ok ? "forgotten" : "not answered true")")
+        // What it held is gone: a relay registered there in this run goes again if it is wanted there again.
+        relaysSent = relaysSent.filter { !$0.hasPrefix(node + "/") }
+        return ok
     }
 
     // MARK: - The old node, told once (§11.4)

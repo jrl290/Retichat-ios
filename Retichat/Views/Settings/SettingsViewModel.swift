@@ -34,6 +34,10 @@ class SettingsViewModel: ObservableObject {
     @Published var channelDisplayName: String
     @Published var rfedNodeIdentityHash: String
     @Published var rfedLxmfPropOverride: String
+    /// The backup node (RFed-spec-next RFed.md §7.3): the switch, on by
+    /// default, and the user's choice, empty for automatic.
+    @Published var rfedBackupOn: Bool
+    @Published var rfedBackupNodeIdentityHash: String
     @Published var filterStrangers: Bool
     @Published var defaultTcpEnabled: Bool
     @Published var rtnodeBluetoothEnabled: Bool
@@ -46,6 +50,8 @@ class SettingsViewModel: ObservableObject {
     private var originalChannelDisplayName: String
     private var originalRfedNodeIdentityHash: String
     private var originalRfedLxmfPropOverride: String
+    private var originalRfedBackupOn: Bool
+    private var originalRfedBackupNodeIdentityHash: String
     private var originalFilterStrangers: Bool
     private var persistedFilterStrangers: Bool
     private var originalDefaultTcpEnabled: Bool
@@ -57,7 +63,37 @@ class SettingsViewModel: ObservableObject {
     var hasChanges: Bool {
         namesChanged ||
         filterStrangers != persistedFilterStrangers ||
+        backupChanged ||
         needsRestart
+    }
+
+    /// The backup switch or the backup node differs from what was saved.
+    /// Applied with no stack restart: RfedBackup gives up the node no longer
+    /// wanted and brings the new one in step (§7.3).
+    var backupChanged: Bool {
+        rfedBackupOn != originalRfedBackupOn ||
+        UserPreferences.normalizedHex(rfedBackupNodeIdentityHash) != UserPreferences.normalizedHex(originalRfedBackupNodeIdentityHash)
+    }
+
+    /// What is wrong with the Backup RFed Node entry, against the RFed node
+    /// entered above it; nil when it may be applied.
+    var backupEntryProblem: String? {
+        let home = UserPreferences.normalizedHex(rfedNodeIdentityHash)
+        return RfedBackupSettings.problem(entry: rfedBackupNodeIdentityHash,
+                                          home: home.isEmpty ? UserPreferences.defaultRfedNodeIdentityHash : home)
+    }
+
+    /// The empty Backup RFed Node field says the backup is chosen by the app,
+    /// and which node it chose.
+    var backupPlaceholder: String {
+        RfedBackupSettings.placeholder(automatic: RfedBackup.shared.automaticChoice)
+    }
+
+    /// Which node is in use while the backup is activated; nil otherwise.
+    var nodeInUseLine: String? {
+        let prefs = UserPreferences.shared
+        return RfedBackupSettings.inUseLine(home: UserPreferences.normalizedHex(prefs.effectiveRfedNodeIdentityHash),
+                                            inUse: prefs.rfedNodeInUse)
     }
 
     /// A display name differs from what was saved. Names apply through the
@@ -100,6 +136,8 @@ class SettingsViewModel: ObservableObject {
         // hidden fallback behind a blank one.
         self.rfedNodeIdentityHash = prefs.effectiveRfedNodeIdentityHash
         self.rfedLxmfPropOverride = prefs.rfedLxmfPropOverride
+        self.rfedBackupOn = prefs.rfedBackupOn
+        self.rfedBackupNodeIdentityHash = prefs.rfedBackupNodeIdentityHash
         self.filterStrangers = prefs.filterStrangers
         self.defaultTcpEnabled = prefs.defaultTcpEnabled
         self.rtnodeBluetoothEnabled = prefs.rtnodeBluetoothEnabled
@@ -109,6 +147,8 @@ class SettingsViewModel: ObservableObject {
         self.originalChannelDisplayName = prefs.channelDisplayName
         self.originalRfedNodeIdentityHash = prefs.effectiveRfedNodeIdentityHash
         self.originalRfedLxmfPropOverride = prefs.rfedLxmfPropOverride
+        self.originalRfedBackupOn = prefs.rfedBackupOn
+        self.originalRfedBackupNodeIdentityHash = prefs.rfedBackupNodeIdentityHash
         self.originalFilterStrangers = prefs.filterStrangers
         self.persistedFilterStrangers = prefs.filterStrangers
         self.originalDefaultTcpEnabled = prefs.defaultTcpEnabled
@@ -148,6 +188,12 @@ class SettingsViewModel: ObservableObject {
         // rfed.notify and lxmf.propagation are derived from the node when they
         // are used (UserPreferences); only the explicit override is saved.
         prefs.rfedLxmfPropOverride = rfedLxmfPropOverride
+        prefs.rfedBackupOn = rfedBackupOn
+        // Saved only as it may be: empty (automatic), or 32 hex other than the RFed node.
+        if backupEntryProblem == nil {
+            rfedBackupNodeIdentityHash = UserPreferences.normalizedHex(rfedBackupNodeIdentityHash)
+            prefs.rfedBackupNodeIdentityHash = rfedBackupNodeIdentityHash
+        }
         prefs.filterStrangers = filterStrangers
     }
 
@@ -198,6 +244,8 @@ class SettingsViewModel: ObservableObject {
         channelDisplayName = originalChannelDisplayName
         rfedNodeIdentityHash = originalRfedNodeIdentityHash
         rfedLxmfPropOverride = originalRfedLxmfPropOverride
+        rfedBackupOn = originalRfedBackupOn
+        rfedBackupNodeIdentityHash = originalRfedBackupNodeIdentityHash
         filterStrangers = originalFilterStrangers
         UserPreferences.shared.filterStrangers = originalFilterStrangers
         persistedFilterStrangers = originalFilterStrangers
@@ -234,6 +282,8 @@ class SettingsViewModel: ObservableObject {
         originalChannelDisplayName = channelDisplayName
         originalRfedNodeIdentityHash = rfedNodeIdentityHash
         originalRfedLxmfPropOverride = rfedLxmfPropOverride
+        originalRfedBackupOn = rfedBackupOn
+        originalRfedBackupNodeIdentityHash = rfedBackupNodeIdentityHash
         originalFilterStrangers = filterStrangers
         persistedFilterStrangers = filterStrangers
         originalDefaultTcpEnabled = defaultTcpEnabled

@@ -246,7 +246,7 @@ enum DistroFirstTests {
         check(barrier.contains("blobQueue.async {") && barrier.contains("Task { @MainActor in done.resume() }"),
               "the barrier queues behind the unwraps and their main-actor hand-offs")
         check(!barrier.contains("sleep") && !barrier.contains("asyncAfter"), "a completion signal, never a wait for time")
-        let pullRun = body(distro, "private func runPull(_ k: RegKey, _ dest: Data) async -> DistroFirst.PullOutcome {", "// MARK: - Inbound")
+        let pullRun = body(distro, "private func runPull(_ k: RegKey, _ dest: Data, at rfedNode: String) async -> DistroFirst.PullOutcome {", "// MARK: - Inbound")
         check(pullRun.contains("unfinished = \"cancelled: the stack stopped or the distro changed while round \\(round) waited for RFed\""),
               "a stop under a round is said as cancelled")
         check(pullRun.contains("unfinished = \"cancelled: the stack stopped or the distro changed before round \\(round)\""), "and before one")
@@ -262,7 +262,7 @@ enum DistroFirstTests {
         check(announce.contains("let said = \"Distro announce: \\(verdict.reason ?? \"no answer\")\"") && announce.contains("print(\"[Distro] \\(said)\")"),
               "the announce says no answer or the refusal with the node's reason")
         check(!announce.contains("status.lastError = \"RFed refused the pre-signed announce\""), "never a refusal for no answer")
-        let register = body(distro, "private func register(_ k: RegKey, atHello: Bool) async {", "private func publishAnnounce(")
+        let register = body(distro, "private func register(_ k: RegKey, atHello: Bool, at node: String? = nil) async -> Bool {", "private func publishAnnounce(")
         check(register.contains("fail(k, \"registration: \\(verdict.reason ?? \"no answer\")\")")
               && !register.contains("fail(k, \"RFed link not reachable\")"), "the registration too")
 
