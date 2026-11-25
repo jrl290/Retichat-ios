@@ -120,13 +120,14 @@ final class RfedNotifyRegistrar {
     }
 
     /// The bridge this device's wakes go through: configured, with a push
-    /// token, and the old-form token removed (§11.4). Wanted at the node from
+    /// token, and the old-form removal done with (§11.4: proved, or sent at
+    /// two starts with no proof). Wanted at the node from
     /// then on, also before this run's registration at the bridge is in:
     /// removing the row at each start until then would leave the device
     /// unwakeable meanwhile.
     @MainActor private var wantedBridge: Data? {
         guard let bridge = ApnsBridgeHashes.pushBridge, !prefs.apnsDeviceToken.isEmpty,
-              prefs.rfedOldTokenRemoved else { return nil }
+              prefs.rfedOldTokenRemovalDone else { return nil }
         return bridge
     }
 

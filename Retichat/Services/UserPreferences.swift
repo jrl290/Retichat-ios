@@ -217,6 +217,11 @@ final class UserPreferences {
         set { defaults.set(newValue, forKey: "rfed_old_token_removal_sends") }
     }
 
+    /// The old-form removal is done with (RFed §11.4): proved by the bridge,
+    /// or sent at two starts with no proof, after which the token goes in the
+    /// new form anyway (James, 2026-11-24: "Yes, register anyway").
+    var rfedOldTokenRemovalDone: Bool { rfedOldTokenRemoved || rfedOldTokenRemovalSends >= 2 }
+
     /// The old-version node was told once to forget this device (RFed §11.4).
     var rfedOldNodeTold: Bool {
         get { defaults.bool(forKey: "rfed_old_node_told") }

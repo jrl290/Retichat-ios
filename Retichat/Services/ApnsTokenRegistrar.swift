@@ -70,16 +70,15 @@ final class ApnsTokenRegistrar {
         let key = "\(tokenTag)/\(env)/\(bridge.hexString.prefix(8))"
         guard registered != key else { return }
 
-        guard prefs.rfedOldTokenRemoved else {
+        guard prefs.rfedOldTokenRemovalDone else {
             // §11.4: today's removal first, proved by the bridge. It goes at a
             // start, and once more at the next start when it was not proved,
             // never again and never twice in one run (item 23: "the one
-            // re-send decided for that send").
+            // re-send decided for that send"). Not proved at the second start
+            // either, the token goes in the new form all the same (James,
+            // 2026-11-24: "Yes, register anyway"): a phone that could not
+            // reach the bridge at both starts would otherwise get no pushes.
             guard !removalSentThisRun else { return }
-            guard prefs.rfedOldTokenRemovalSends < 2 else {
-                print("[APNsRegistrar] the token's old-form removal went at two starts and was not proved: it is not sent again, and the token is not registered in the new form")
-                return
-            }
             inFlight = true
             let went = RfedProtocol.oldTokenRemoval(bridge: bridge, apple: true, device: subscriberHash) { proved in
                 Task { @MainActor in
@@ -88,10 +87,12 @@ final class ApnsTokenRegistrar {
                         self.prefs.rfedOldTokenRemoved = true
                         print("[APNsRegistrar] the bridge proved the token's old-form removal: registering it in the new form")
                         self.registerIfNeeded(subscriberHash: subscriberHash)
-                    } else {
-                        let again = self.prefs.rfedOldTokenRemovalSends < 2
-                        print("[APNsRegistrar] the token's old-form removal was not proved: \(again ? "it goes once more at the next start" : "it is not sent again"), and the new form waits for its proof")
+                    } else if self.prefs.rfedOldTokenRemovalSends < 2 {
+                        print("[APNsRegistrar] the token's old-form removal was not proved: it goes once more at the next start, and the new form waits for its proof")
                         self.takeAskedAgain()
+                    } else {
+                        print("[APNsRegistrar] the token's old-form removal was not proved at its second start either: it is not sent again, and the token goes in the new form all the same")
+                        self.registerIfNeeded(subscriberHash: subscriberHash)
                     }
                 }
             }
@@ -105,6 +106,9 @@ final class ApnsTokenRegistrar {
                 waitForBridge(bridge, subscriberHash: subscriberHash)
             }
             return
+        }
+        if !prefs.rfedOldTokenRemoved {
+            print("[APNsRegistrar] the token's old-form removal went at two starts with no proof: the token goes in the new form all the same")
         }
         inFlight = true
         let went = RfedProtocol.bridgeToken(bridge: bridge, alias: alias, token: apnsToken, environment: env) { json in
