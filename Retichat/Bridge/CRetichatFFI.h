@@ -1093,17 +1093,13 @@ uint8_t *retichat_propagation_build_upload(const uint8_t *distro_public_key, uin
 /// (retichat_distro_seal) for the node `node` (16 bytes): `sealed` exactly as
 /// stored, never encrypted again, stamped anew for the node's cost (read from
 /// its announce; unknown is an error, and the node's path is requested), the
-/// timebase now. With with_claim non-zero it carries the distro sync proof
-/// [id, distro_public_key, sig], so RFed delivers it without waking the
-/// distro's devices: set it only when the node is the configured RFed's own
-/// lxmf.propagation (any other node gets LXMF's two-element upload). A stored
-/// proof that does not hold is not sent (the upload goes without it, logged as
-/// an error). BLOCKS while the stamp is mined: never on the main thread. Heap
-/// bytes, or NULL (rns_last_error) with nothing sent.
+/// timebase now, in LXMF's two-element upload whatever the node. It carries no
+/// distro sync proof: stock LXMF propagation drops an envelope of any other
+/// length. sealed must be addressed to the lxmf.delivery of distro_public_key. BLOCKS
+/// while the stamp is mined: never on the main thread. Heap bytes, or NULL
+/// (rns_last_error) with nothing sent.
 uint8_t *retichat_propagation_build_sealed_upload(const uint8_t *distro_public_key, uint32_t key_len,
                                                   const uint8_t *sealed, uint32_t sealed_len,
-                                                  const uint8_t *sig, uint32_t sig_len,
-                                                  int32_t with_claim,
                                                   const uint8_t *node, uint32_t node_len,
                                                   uint32_t *out_len);
 
@@ -1251,13 +1247,11 @@ uint8_t *retichat_distro_direct_sign(uint64_t distro_handle, const uint8_t *seal
 
 /// One upload of a message received direct for the node `node`: `sealed` and
 /// the sender's `stamp` unchanged while it meets the node's cost, a new stamp
-/// when the cost has risen above it, the claim only when with_claim is
-/// non-zero. BLOCKS while a stamp is mined. Heap bytes, or NULL (rns_last_error).
+/// when the cost has risen above it, in LXMF's two-element upload. BLOCKS
+/// while a stamp is mined. Heap bytes, or NULL (rns_last_error).
 uint8_t *retichat_propagation_build_direct_upload(const uint8_t *distro_public_key, uint32_t key_len,
                                                   const uint8_t *sealed, uint32_t sealed_len,
                                                   const uint8_t *stamp, uint32_t stamp_len,
-                                                  const uint8_t *sig, uint32_t sig_len,
-                                                  int32_t with_claim,
                                                   const uint8_t *node, uint32_t node_len,
                                                   uint32_t *out_len);
 

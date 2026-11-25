@@ -20,14 +20,15 @@
 //!   before entries were sealed (the legacy build).
 //! * [`build_sealed_propagation_upload`]: the upload of a message sealed once
 //!   when it was owed (RFed SPEC §17.13, DISTRO-SYNC-PROOF-DESIGN.md §5.2): the
-//!   same sealed bytes every time, stamped for the node anew, with the distro
-//!   sync proof when the caller's gate (§5.4) says the node is the RFed's own.
-//!   The envelope is `lxmf_rust::distro::sealed_upload`, shared with RFed's
-//!   reader and with Retichat-android, never written here.
+//!   same sealed bytes every time, stamped for the node anew, in LXMF's
+//!   two-element envelope whatever the node. It carries no distro sync proof:
+//!   that third element went with the old protocol, and stock LXMF propagation
+//!   drops any other envelope. The envelope is `lxmf_rust::distro::sealed_upload`
+//!   with no claim, shared with Retichat-android, never written here.
 
 use std::sync::{Arc, Mutex};
 
-use lxmf_rust::distro::{propagation_payload, sealed_upload, sync_transient_id, SyncClaim};
+use lxmf_rust::distro::{propagation_payload, sealed_upload, sync_transient_id};
 use lxmf_rust::lx_message::LXMessage;
 use lxmf_rust::lx_stamper::{generate_stamp, WORKBLOCK_EXPAND_ROUNDS_PN};
 use reticulum_rust::destination::{Destination, DestinationType};
@@ -182,47 +183,58 @@ pub fn build_propagation_upload(distro_public_key: &[u8], packed: &[u8], stamp_c
 /// once by `lxmf_rust::distro::seal_for_sync` when the entry was owed, and
 /// carried by every upload of it unchanged, never encrypted again. The stamp is
 /// mined anew over `transient_id = SHA-256(sealed)` at the node's `stamp_cost`,
-/// and the timebase is now. With `with_claim`, the upload carries the distro
-/// sync proof `[id, distro_public_key, sync_sig]` (`sync_sig` is D's signature
-/// stored with the entry); the caller passes it only for the RFed's own
-/// `lxmf.propagation` (the gate, §5.4), since LXMF drops an upload whose
-/// envelope is not exactly two elements. See [`sealed_upload_with_stamp`] for
-/// what a claim that does not hold comes to.
+/// and the timebase is now. The upload is LXMF's two-element envelope, for any
+/// node: it carries no distro sync proof (D's signature stored with the entry is
+/// not sent), since stock LXMF propagation drops an upload whose envelope is not
+/// exactly two elements.
 ///
-/// Fails, with nothing left, when `sealed` is too short to be a message or the
-/// stamp cannot be mined.
-pub fn build_sealed_propagation_upload(
-    distro_public_key: &[u8],
-    sealed: &[u8],
-    sync_sig: &[u8],
-    with_claim: bool,
-    stamp_cost: u32,
-) -> Result<Vec<u8>, String> {
-    if sealed.len() <= DEST_LEN {
-        return Err(format!("a sealed message is longer than {DEST_LEN} bytes, this is {}", sealed.len()));
-    }
+/// Fails, with nothing left, when `sealed` is too short to be a message, is not
+/// addressed to the `lxmf.delivery` of `distro_public_key`, or the stamp cannot
+/// be mined. As Retichat-android's `build_sealed_upload`.
+pub fn build_sealed_propagation_upload(distro_public_key: &[u8], sealed: &[u8], stamp_cost: u32) -> Result<Vec<u8>, String> {
+    check_sealed_destination(distro_public_key, sealed)?;
     // The transient id is the hash of what the node stores, before the stamp.
     let transient_id = sync_transient_id(sealed);
     let (stamp, _value) = generate_stamp(&transient_id, stamp_cost, WORKBLOCK_EXPAND_ROUNDS_PN);
     let stamp = stamp.ok_or_else(|| format!("the propagation stamp (cost {stamp_cost}) could not be generated"))?;
-    sealed_upload_with_stamp(distro_public_key, sealed, sync_sig, with_claim, &stamp, now_seconds())
+    sealed_upload_with_stamp(sealed, &stamp, now_seconds())
 }
 
 /// One upload of a message this device received direct at its offline address (RFed SPEC §17.15
 /// "Taking a message"): the sealed bytes as the sender sent them, and the sender's own `stamp` with
 /// them, unchanged, when it still meets the node's `stamp_cost`. If the node's cost has risen above
 /// it since, a new stamp is mined, as `build_sealed_propagation_upload` does for every upload of a
-/// Distro Sync of a send; the claim is that function's. The sealed message must be addressed to the
-/// `lxmf.delivery` of `distro_public_key` and no other. Blocks while a stamp is mined. As
-/// Retichat-android's `build_direct_upload`.
+/// Distro Sync of a send; the envelope is that function's two elements. The sealed message must be
+/// addressed to the `lxmf.delivery` of `distro_public_key` and no other. Blocks while a stamp is
+/// mined. As Retichat-android's `build_direct_upload`.
 pub fn build_direct_upload(
     distro_public_key: &[u8],
     sealed: &[u8],
     stamp: &[u8],
-    sync_sig: &[u8],
-    with_claim: bool,
     stamp_cost: u32,
 ) -> Result<Vec<u8>, String> {
+    check_sealed_destination(distro_public_key, sealed)?;
+    let mut stamped = Vec::with_capacity(sealed.len() + stamp.len());
+    stamped.extend_from_slice(sealed);
+    stamped.extend_from_slice(stamp);
+    if stamp.len() == lxmf_rust::lx_stamper::STAMP_SIZE && lxmf_rust::lx_stamper::validate_pn_stamp(&stamped, stamp_cost).is_some() {
+        return sealed_upload_with_stamp(sealed, stamp, now_seconds());
+    }
+    reticulum_rust::log(
+        format!(
+            "[distro-direct] the sender's stamp on {} is below the node's cost of {stamp_cost} now: a new stamp is mined for its upload",
+            reticulum_rust::hexrep(&sealed[..DEST_LEN], false),
+        ),
+        reticulum_rust::LOG_NOTICE,
+        false,
+        false,
+    );
+    build_sealed_propagation_upload(distro_public_key, sealed, stamp_cost)
+}
+
+/// `sealed` is `D_hash | encrypted`, and `D_hash` is the `lxmf.delivery` of
+/// `distro_public_key`: the upload goes to its own distro and no other.
+fn check_sealed_destination(distro_public_key: &[u8], sealed: &[u8]) -> Result<(), String> {
     if sealed.len() <= DEST_LEN {
         return Err(format!("a sealed message is longer than {DEST_LEN} bytes, this is {}", sealed.len()));
     }
@@ -236,67 +248,15 @@ pub fn build_direct_upload(
     if destination.hash != sealed[..DEST_LEN] {
         return Err("the distro's key does not produce the sealed message's destination".to_string());
     }
-    let mut stamped = Vec::with_capacity(sealed.len() + stamp.len());
-    stamped.extend_from_slice(sealed);
-    stamped.extend_from_slice(stamp);
-    if stamp.len() == lxmf_rust::lx_stamper::STAMP_SIZE && lxmf_rust::lx_stamper::validate_pn_stamp(&stamped, stamp_cost).is_some() {
-        return sealed_upload_with_stamp(distro_public_key, sealed, sync_sig, with_claim, stamp, now_seconds());
-    }
-    reticulum_rust::log(
-        format!(
-            "[distro-direct] the sender's stamp on {} is below the node's cost of {stamp_cost} now: a new stamp is mined for its upload",
-            reticulum_rust::hexrep(&sealed[..DEST_LEN], false),
-        ),
-        reticulum_rust::LOG_NOTICE,
-        false,
-        false,
-    );
-    build_sealed_propagation_upload(distro_public_key, sealed, sync_sig, with_claim, stamp_cost)
+    Ok(())
 }
 
 /// The envelope of a sealed upload with its stamp and timebase given
-/// ([`build_sealed_propagation_upload`] mines the one and reads the other).
-///
-/// A claim that does not hold (the key is not the sealed message's
-/// destination's, or the signature is not D's over this message; RFed would
-/// refuse it: `lxmf_rust::distro::sealed_upload` checks it as RFed does) is
-/// not sent: the upload goes without it, the two-element envelope of an
-/// entry owed before sealing, and RFed wakes the distro's devices for it as it
-/// did before the proof. That is said as an error. Failing the build instead
-/// would leave the entry owed and failing at every coming-up, so the message
-/// would never reach the distro: a lost sent copy or membership message costs
-/// the user far more than one wake (DESIGN_PRINCIPLES §3, what a device owes its
-/// distro). It is the same choice as for an entry that could not be sealed
-/// (§5.1: owed without the proof, logged, built the legacy way).
-pub fn sealed_upload_with_stamp(
-    distro_public_key: &[u8],
-    sealed: &[u8],
-    sync_sig: &[u8],
-    with_claim: bool,
-    stamp: &[u8],
-    timebase: f64,
-) -> Result<Vec<u8>, String> {
-    if !with_claim {
-        return sealed_upload(sealed, stamp, None, timebase);
-    }
-    let claimed = SyncClaim::for_sealed(sealed, distro_public_key, sync_sig)
-        .and_then(|claim| sealed_upload(sealed, stamp, Some(&claim), timebase));
-    match claimed {
-        Ok(upload) => Ok(upload),
-        Err(e) => {
-            let upload = sealed_upload(sealed, stamp, None, timebase)?;
-            reticulum_rust::log(
-                format!(
-                    "[DistroOutbox] the distro sync proof stored with an owed upload does not hold ({e}): \
-                     it goes without the proof, and RFed wakes the distro's devices for it as before (RFed SPEC §17.13)"
-                ),
-                reticulum_rust::LOG_ERROR,
-                false,
-                false,
-            );
-            Ok(upload)
-        }
-    }
+/// ([`build_sealed_propagation_upload`] mines the one and reads the other):
+/// LXMF's two elements, `[timebase, [sealed | stamp]]`, with no claim. Fails
+/// when `sealed` is too short to be a message or the stamp is not 32 bytes.
+pub fn sealed_upload_with_stamp(sealed: &[u8], stamp: &[u8], timebase: f64) -> Result<Vec<u8>, String> {
+    sealed_upload(sealed, stamp, None, timebase)
 }
 
 fn now_seconds() -> f64 {
@@ -583,7 +543,7 @@ mod tests {
         );
     }
 
-    // ---- The distro sync proof (RFed SPEC §17.13; DISTRO-SYNC-PROOF-DESIGN.md §5.2, §13.1 iOS) ----
+    // ---- The sealed build, with no distro sync proof (RFed SPEC §17.13; DISTRO-SYNC-PROOF-DESIGN.md §5.2) ----
 
     /// The shared golden vector (LXMF-rust tests/distro_sync_vectors.json, made with the Python
     /// reference; RFed and Retichat-js assert the same one).
@@ -596,31 +556,28 @@ mod tests {
     }
 
     #[test]
-    fn a_sealed_upload_is_the_golden_vectors_envelope_with_the_claim_and_the_legacy_one_without() {
+    fn a_sealed_upload_is_the_golden_vectors_two_element_envelope() {
         let v = golden();
         let field = |k: &str| unhex(v[k].as_str().unwrap_or_else(|| panic!("{k}")));
-        let key = unhex(v["distro"]["public_key_hex"].as_str().unwrap());
-        let (sealed, sig, stamp) = (field("sealed_hex"), field("sig_hex"), field("stamp_hex"));
+        let (sealed, stamp) = (field("sealed_hex"), field("stamp_hex"));
         let timebase = v["timebase"].as_f64().unwrap();
-        let with = sealed_upload_with_stamp(&key, &sealed, &sig, true, &stamp, timebase).unwrap();
-        assert_eq!(hex(&with), v["envelope_hex"].as_str().unwrap(), "byte for byte the three-element envelope");
-        let without = sealed_upload_with_stamp(&key, &sealed, &sig, false, &stamp, timebase).unwrap();
-        assert_eq!(hex(&without), v["envelope_legacy_hex"].as_str().unwrap(), "and today's two-element one");
+        let upload = sealed_upload_with_stamp(&sealed, &stamp, timebase).unwrap();
+        assert_eq!(hex(&upload), v["envelope_legacy_hex"].as_str().unwrap(), "byte for byte LXMF's two-element envelope");
         // The legacy builder's wrapper over the same lxmf_data is the same two-element bytes.
         let mut lxmf_data = sealed.clone();
         lxmf_data.extend_from_slice(&stamp);
-        assert_eq!(propagation_payload(timebase, &lxmf_data), without);
+        assert_eq!(propagation_payload(timebase, &lxmf_data), upload);
     }
 
-    /// One message's sealed upload: `[f64, [bin sealed|stamp]]`, plus the claim map when there is one.
-    fn sealed_parts(upload: &[u8]) -> (f64, Vec<u8>, Option<Value>) {
+    /// One message's sealed upload: `[f64, [bin sealed|stamp]]`, exactly two elements (no claim).
+    fn sealed_parts(upload: &[u8]) -> (f64, Vec<u8>) {
         let Value::Array(items) = rmpv::decode::read_value(&mut &upload[..]).unwrap() else { panic!("an array") };
-        assert!(items.len() == 2 || items.len() == 3, "two or three elements, not {}", items.len());
+        assert_eq!(items.len(), 2, "LXMF's two elements, no claim");
         let Value::F64(timebase) = items[0] else { panic!("an f64 timebase") };
         let Value::Array(ref messages) = items[1] else { panic!("an array of messages") };
         assert_eq!(messages.len(), 1, "the outbox sends one message per upload");
         let Value::Binary(ref data) = messages[0] else { panic!("lxmf_data is a bin") };
-        (timebase, data.clone(), items.get(2).cloned())
+        (timebase, data.clone())
     }
 
     /// The sealed twin of `a_free_node_still_gets_a_stamp_and_two_uploads_differ_but_carry_one_message`:
@@ -631,14 +588,14 @@ mod tests {
     fn two_sealed_builds_share_the_sealed_bytes_and_transient_id_and_differ_only_in_stamp_and_timebase() {
         let (distro, hash, msg) = distro_message("sent text");
         let packed = pack_message(&Arc::new(Mutex::new(msg))).unwrap();
-        let key = distro.get_public_key().unwrap();
         let sealed = lxmf_rust::distro::seal_for_sync(&distro, &packed).expect("sealed once, when owed");
         let cost = 4;
-        let a = build_sealed_propagation_upload(&key, &sealed.sealed, &sealed.sig, false, cost).unwrap();
-        let b = build_sealed_propagation_upload(&key, &sealed.sealed, &sealed.sig, false, cost).unwrap();
-        let (ta, da, ea) = sealed_parts(&a);
-        let (tb, db, eb) = sealed_parts(&b);
-        assert!(ea.is_none() && eb.is_none(), "no claim asked for: two elements");
+        let key = distro.get_public_key().unwrap();
+        let a = build_sealed_propagation_upload(&key, &sealed.sealed, cost).unwrap();
+        let b = build_sealed_propagation_upload(&key, &sealed.sealed, cost).unwrap();
+        assert_eq!((a[0], b[0]), (0x92, 0x92), "a fixarray of two: no claim");
+        let (ta, da) = sealed_parts(&a);
+        let (tb, db) = sealed_parts(&b);
         assert!(ta > 1_700_000_000.0 && tb >= ta, "the timebase is now, each time");
         assert_eq!(&da[..da.len() - 32], &sealed.sealed[..], "the sealed bytes, unchanged");
         assert_eq!(&db[..db.len() - 32], &sealed.sealed[..], "the same sealed bytes again: never encrypted anew");
@@ -659,22 +616,6 @@ mod tests {
         assert_eq!(m.content, "sent text");
         assert_eq!(m.source_hash, hash);
         assert!(m.signature_validated);
-
-        // With the claim, the same sealed bytes and a third element RFed reads: a native map
-        // {"rfed.distro.sync": [[bin16 id, bin64 key, bin64 sig]]} (CHECK_THESE_THINGS_FIRST §11),
-        // and the claim holds for this message as RFed checks it.
-        let c = build_sealed_propagation_upload(&key, &sealed.sealed, &sealed.sig, true, cost).unwrap();
-        assert_eq!(c[0], 0x93, "a fixarray of three");
-        let (_, dc, ec) = sealed_parts(&c);
-        assert_eq!(&dc[..dc.len() - 32], &sealed.sealed[..]);
-        let ec = ec.expect("the claim");
-        let claims = lxmf_rust::distro::decode_sync_extension(&ec, 1);
-        assert_eq!((claims.malformed, claims.duplicate, claims.ignored), (0, 0, 0), "one well-formed claim");
-        let id: [u8; 16] = sync_transient_id(&sealed.sealed)[..16].try_into().unwrap();
-        let claim = claims.by_id.get(&id).expect("the claim is for this message's id");
-        assert_eq!(claim.distro_pubkey.to_vec(), key);
-        assert_eq!(claim.sig, sealed.sig);
-        assert!(lxmf_rust::distro::verify_sync_claim(claim, &sync_transient_id(&sealed.sealed), &sealed.sealed).is_ok());
     }
 
     /// RFed SPEC §17.15: a message received direct goes up with the sender's own stamp, unless the
@@ -689,51 +630,34 @@ mod tests {
         let (stamp, value) = generate_stamp(&sync_transient_id(&sealed.sealed), 3, WORKBLOCK_EXPAND_ROUNDS_PN);
         let stamp = stamp.unwrap();
 
-        let kept = build_direct_upload(&key, &sealed.sealed, &stamp, &sealed.sig, true, 3).unwrap();
-        let (_, data, extension) = sealed_parts(&kept);
-        assert!(extension.is_some(), "the claim, as for a Distro Sync of a send");
+        let kept = build_direct_upload(&key, &sealed.sealed, &stamp, 3).unwrap();
+        let (_, data) = sealed_parts(&kept);
         assert_eq!(&data[..data.len() - 32], &sealed.sealed[..]);
         assert_eq!(&data[data.len() - 32..], &stamp[..], "the sender's stamp, unchanged");
 
         // The node's cost rose above the stamp: a new one, at the new cost.
         let cost = value + 1;
-        let restamped = build_direct_upload(&key, &sealed.sealed, &stamp, &sealed.sig, false, cost).unwrap();
-        let (_, data, extension) = sealed_parts(&restamped);
-        assert!(extension.is_none());
+        let restamped = build_direct_upload(&key, &sealed.sealed, &stamp, cost).unwrap();
+        let (_, data) = sealed_parts(&restamped);
         assert_eq!(&data[..data.len() - 32], &sealed.sealed[..]);
         assert!(lxmf_rust::lx_stamper::validate_pn_stamp(&data, cost).is_some());
         // A stamp that is no stamp is replaced too; another distro's key is refused.
-        assert!(build_direct_upload(&key, &sealed.sealed, &[1, 2, 3], &sealed.sig, false, 0).is_ok());
-        assert!(build_direct_upload(&Identity::new(true).get_public_key().unwrap(), &sealed.sealed, &stamp, &sealed.sig, false, 0).is_err());
+        assert!(build_direct_upload(&key, &sealed.sealed, &[1, 2, 3], 0).is_ok());
+        assert!(build_direct_upload(&Identity::new(true).get_public_key().unwrap(), &sealed.sealed, &stamp, 0).is_err());
     }
 
-    /// A stored claim RFed would refuse (a signature over another message, another distro's key, a
-    /// field of the wrong length) is never sent: the upload goes without it, as an entry owed before
-    /// sealing does, and the message still reaches the distro. An error, not a build failure.
+    /// A sealed message too short to be one, one addressed to another distro, or a stamp that is not
+    /// 32 bytes, is no upload.
     #[test]
-    fn a_claim_that_does_not_hold_is_not_sent_and_the_message_still_goes() {
+    fn a_sealed_message_too_short_or_a_stamp_not_32_bytes_is_no_upload() {
         let (distro, _hash, msg) = distro_message("x");
         let packed = pack_message(&Arc::new(Mutex::new(msg))).unwrap();
-        let key = distro.get_public_key().unwrap();
         let sealed = lxmf_rust::distro::seal_for_sync(&distro, &packed).unwrap();
-        let (other_distro, _other_hash, other_msg) = distro_message("y");
-        let other_key = other_distro.get_public_key().unwrap();
-        let other = lxmf_rust::distro::seal_for_sync(&other_distro, &pack_message(&Arc::new(Mutex::new(other_msg))).unwrap()).unwrap();
-        let stamp = [0u8; 32];
-        for (what, k, sig) in [
-            ("a signature over another message", key.clone(), other.sig.to_vec()),
-            ("another distro's key", other_key.clone(), sealed.sig.to_vec()),
-            ("a 63-byte signature", key.clone(), sealed.sig[..63].to_vec()),
-            ("a 65-byte key", [key.clone(), vec![0]].concat(), sealed.sig.to_vec()),
-        ] {
-            let upload = sealed_upload_with_stamp(&k, &sealed.sealed, &sig, true, &stamp, 1.5).unwrap_or_else(|e| panic!("{what}: {e}"));
-            let (_, data, extension) = sealed_parts(&upload);
-            assert!(extension.is_none(), "{what}: no claim goes");
-            assert_eq!(&data[..data.len() - 32], &sealed.sealed[..], "{what}: the message goes all the same");
-        }
-        // A sealed message too short to be one, or a stamp that is not 32 bytes, is no upload.
-        assert!(build_sealed_propagation_upload(&key, &sealed.sealed[..16], &sealed.sig, false, 0).is_err());
-        assert!(sealed_upload_with_stamp(&key, &sealed.sealed, &sealed.sig, false, &[0u8; 31], 1.5).is_err());
-        assert!(sealed_upload_with_stamp(&key, &sealed.sealed, &sealed.sig, true, &[0u8; 31], 1.5).is_err());
+        let key = distro.get_public_key().unwrap();
+        assert!(build_sealed_propagation_upload(&key, &sealed.sealed[..16], 0).is_err());
+        let other = Identity::new(true).get_public_key().unwrap();
+        assert!(build_sealed_propagation_upload(&other, &sealed.sealed, 0).is_err(), "another distro's key: no upload");
+        assert!(sealed_upload_with_stamp(&sealed.sealed, &[0u8; 31], 1.5).is_err());
+        assert!(sealed_upload_with_stamp(&sealed.sealed, &[0u8; 32], 1.5).is_ok());
     }
 }

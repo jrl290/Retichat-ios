@@ -58,7 +58,6 @@ let creator = String(repeating: "c3", count: 16)
 let distro = String(repeating: "d1", count: 16)
 let general = String(repeating: "c0", count: 16)
 let ops = String(repeating: "c1", count: 16)
-let rfedNode = Data(repeating: 0xa7, count: 16)
 
 /// The model list RetichatApp's ModelContainer has now.
 @MainActor
@@ -106,8 +105,7 @@ func everyOldRowSurvivesAndAnEntryOwedBeforeLoadsWithNoSealAndBuildsTheLegacyWay
     checkEqual(loaded.map(\.id), ["channel:\(general)", "sent:aa"], "the outbox loads both")
     check(loaded.allSatisfy { $0.sealed == nil && $0.syncSig == nil }, "with no seal and no proof")
     for entry in loaded {
-        checkEqual(UploadBuild.of(entry, node: rfedNode, rfedDerived: rfedNode), .legacy,
-                   "\(entry.id) is built the legacy way, even for the RFed's own node")
+        checkEqual(UploadBuild.of(entry), .legacy, "\(entry.id) is built the legacy way")
     }
 }
 
@@ -129,8 +127,7 @@ func anEntryOwedNowKeepsItsSealAndProofAcrossARestartAndAReplacementTakesItsOwn(
     checkEqual(loaded[3].sealed, leave.sealed, "the membership message's sealed bytes")
     checkEqual(loaded[3].syncSig, leave.syncSig, "and its proof")
     checkEqual(loaded[3].op ?? "", "leave", "with its other fields")
-    checkEqual(UploadBuild.of(loaded[2], node: rfedNode, rfedDerived: rfedNode), .sealed(withClaim: true),
-               "a sealed entry carries its claim to the RFed's own node after a restart")
+    checkEqual(UploadBuild.of(loaded[2]), .sealed, "a sealed entry still builds from its seal after a restart")
 
     // A later action on an old row's channel replaces it in place, sealed now.
     let rejoin = sealedEntry("channel:\(general)", "j03", kind: .channel)
@@ -148,7 +145,7 @@ func anEntryOwedNowKeepsItsSealAndProofAcrossARestartAndAReplacementTakesItsOwn(
     checkEqual(after[2].sealed, rejoin.sealed, "the old row gained the replacement's seal")
     checkEqual(after[2].syncSig, rejoin.syncSig, "and its proof")
     check(after[3].sealed == nil && after[3].syncSig == nil, "a replacement with no seal leaves none of the old one's")
-    checkEqual(UploadBuild.of(after[3], node: rfedNode, rfedDerived: rfedNode), .legacy, "so it goes the legacy way")
+    checkEqual(UploadBuild.of(after[3]), .legacy, "so it goes the legacy way")
 }
 
 @main

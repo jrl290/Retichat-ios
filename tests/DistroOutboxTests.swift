@@ -1949,10 +1949,7 @@ func aNeverLeftAfterTheStacksStopDecidesNothingAndTheUpEdgeSendsNothing() async 
     }
 }
 
-// MARK: - the distro sync proof's build (RFed SPEC §17.13; DISTRO-SYNC-PROOF-DESIGN.md §5.2, §5.4)
-
-let rfedNode = Data(repeating: 0xa7, count: 16)
-let overrideNode = Data(repeating: 0x0e, count: 16)
+// MARK: - the sealed build (RFed SPEC §17.13; DISTRO-SYNC-PROOF-DESIGN.md §5.2)
 
 func sealed(_ entry: OwedEntry) -> OwedEntry {
     var e = entry
@@ -1961,28 +1958,21 @@ func sealed(_ entry: OwedEntry) -> OwedEntry {
     return e
 }
 
-func theGateSendsTheProofOnlyToTheConfiguredRfedsOwnPropagationNode() {
+func aSealedEntryBuildsSealedAndOneWithoutBothFieldsTheLegacyWay() {
     let copy = sealed(sentCopy("c"))
     let join = sealed(channel("join", "public.tea", "j"))
     for entry in [copy, join] {
-        // Both kinds carry the proof (James, 2026-10-10, Q1).
-        checkEqual(UploadBuild.of(entry, node: rfedNode, rfedDerived: rfedNode), .sealed(withClaim: true),
-                   "\(entry.kind): the RFed's own lxmf.propagation gets three elements")
-        checkEqual(UploadBuild.of(entry, node: overrideNode, rfedDerived: rfedNode), .sealed(withClaim: false),
-                   "\(entry.kind): an override gets LXMF's two, the same sealed bytes")
-        checkEqual(UploadBuild.of(entry, node: rfedNode, rfedDerived: nil), .sealed(withClaim: false),
-                   "\(entry.kind): no RFed known, no proof")
-        checkEqual(UploadBuild.of(entry, node: rfedNode, rfedDerived: Data(rfedNode.prefix(15))), .sealed(withClaim: false),
-                   "\(entry.kind): a derived hash that is not one is no match")
+        // Both kinds are sealed (James, 2026-10-10, Q1); no upload carries the proof now.
+        checkEqual(UploadBuild.of(entry), .sealed, "\(entry.kind): built from its sealed bytes")
     }
-    // An entry owed before entries were sealed, or one that could not be sealed: the old builder, no proof.
-    checkEqual(UploadBuild.of(sentCopy("old"), node: rfedNode, rfedDerived: rfedNode), .legacy, "a legacy entry")
+    // An entry owed before entries were sealed, or one that could not be sealed: the old builder.
+    checkEqual(UploadBuild.of(sentCopy("old")), .legacy, "a legacy entry")
     var half = sentCopy("half")
     half.sealed = Data("s".utf8)
-    checkEqual(UploadBuild.of(half, node: rfedNode, rfedDerived: rfedNode), .legacy, "both fields or neither")
+    checkEqual(UploadBuild.of(half), .legacy, "both fields or neither")
     half.sealed = nil
     half.syncSig = Data(repeating: 1, count: 64)
-    checkEqual(UploadBuild.of(half, node: rfedNode, rfedDerived: rfedNode), .legacy, "both fields or neither")
+    checkEqual(UploadBuild.of(half), .legacy, "both fields or neither")
 }
 
 func aSealedEntryKeepsItsSealAndProofThroughTheOutboxAndASentCopyOwedToADistroGivenUpStillBuildsWithIt() async {
@@ -2006,10 +1996,9 @@ func aSealedEntryKeepsItsSealAndProofThroughTheOutboxAndASentCopyOwedToADistroGi
             return
         }
         checkEqual(built.sealed, copy.sealed, "built from its own sealed bytes")
-        checkEqual(built.syncSig, copy.syncSig, "with its own proof")
+        checkEqual(built.syncSig, copy.syncSig, "with its own proof kept")
         checkEqual(built.distroKey, d1.publicKey, "and its own distro's key")
-        checkEqual(UploadBuild.of(built, node: rfedNode, rfedDerived: rfedNode), .sealed(withClaim: true),
-                   "after forget a SENT entry still builds with its claim")
+        checkEqual(UploadBuild.of(built), .sealed, "after forget a SENT entry still builds sealed")
     }
 }
 
@@ -2419,7 +2408,7 @@ enum DistroOutboxTests {
             ("only the link coming up starts a flush", onlyTheLinkComingUpStartsAFlush),
             ("an owed upload is made by five paths and no other", anOwedUploadIsMadeByFivePathsAndNoOther),
             ("an up-edge that came during the send is asked only once the never-left is recorded, and sends nothing else", anUpEdgeThatCameDuringTheSendIsAskedOnlyOnceTheNeverLeftIsRecordedAndSendsNothingElse),
-            ("the gate sends the proof only to the configured RFed's own propagation node", theGateSendsTheProofOnlyToTheConfiguredRfedsOwnPropagationNode),
+            ("a sealed entry builds sealed, and one without both fields the legacy way", aSealedEntryBuildsSealedAndOneWithoutBothFieldsTheLegacyWay),
             ("only an interface coming back sends what never left, and it sends nothing else", onlyAnInterfaceComingBackSendsWhatNeverLeftAndItSendsNothingElse),
             ("the never-left decision and its record are made in one place each", theNeverLeftDecisionAndItsRecordAreMadeInOnePlaceEach),
             ("the third ruling's send is the loss of an upload on another link and nothing else", theThirdRulingsSendIsTheLossOfAnUploadOnAnotherLinkAndNothingElse),

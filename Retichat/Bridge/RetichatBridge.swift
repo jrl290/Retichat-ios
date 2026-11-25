@@ -678,9 +678,11 @@ private func deliveryTrampoline(
 // MARK: - What a device owes its distro (RFed SPEC §17.12, §17.11)
 
 // Mirrors Retichat-android RetichatBridge.kt: messageSetDistroChannelSync,
-// messagePack, distroSeal, propagationBuildUpload, propagationBuildSealedUpload,
-// propagationLink, propagationUpload and propagationLinkEventsRegister. The
-// outbox itself is Services/DistroOutbox.swift;
+// messagePack, distroSeal, propagationBuildUpload, propagationBuildSealedUpload
+// (here without the sync signature and the claim flag: no upload carries the
+// Distro Sync proof since the old protocol went), propagationLink,
+// propagationUpload and propagationLinkEventsRegister. The outbox itself is
+// Services/DistroOutbox.swift;
 // these are what it cannot make from Swift (rust/retichat-ffi distro_outbox.rs
 // has the parts that need no stack). Nothing here sends on a timer or sends again.
 
@@ -948,6 +950,8 @@ extension RetichatBridge {
 
     /// A message sealed for the distro sync proof (RFed SPEC §17.13): `sealed`
     /// (`D_hash | D.encrypt(packed[16..])`) and `syncSig`, D's signature over it.
+    /// The outbox stores both with the entry; every upload carries `sealed`, but
+    /// none sends `syncSig` since the proof went with the old protocol.
     nonisolated struct DistroSealed: Equatable, Sendable {
         let sealed: Data
         let syncSig: Data
@@ -973,27 +977,22 @@ extension RetichatBridge {
     }
 
     /// The propagation upload of a sealed entry for the node `node`: `sealed` exactly as
-    /// stored, never encrypted again, stamped for the node's cost, with the distro sync
-    /// proof `[id, distroPublicKey, syncSig]` only when `withClaim` (the gate: `node` is
-    /// the configured RFed's own lxmf.propagation, `UploadBuild.of`). BLOCKS while the
-    /// stamp is mined: never on the main thread. Nil with the error slot set when it
-    /// cannot be built (the node's cost is not known: its path is requested); nothing
-    /// has left.
-    nonisolated func propagationBuildSealedUpload(distroPublicKey: Data, sealed: Data, syncSig: Data,
-                                                  withClaim: Bool, node: Data) -> Data? {
+    /// stored, never encrypted again, stamped for the node's cost, in LXMF's two-element
+    /// upload whatever the node. It carries no distro sync proof: stock LXMF propagation
+    /// drops an envelope of any other length. `sealed` must be addressed to the
+    /// lxmf.delivery of `distroPublicKey`. BLOCKS while the stamp is mined: never on the main
+    /// thread. Nil with the error slot set when it cannot be built (the node's cost is not
+    /// known: its path is requested); nothing has left.
+    nonisolated func propagationBuildSealedUpload(distroPublicKey: Data, sealed: Data, node: Data) -> Data? {
         var outLen: UInt32 = 0
         let ptr = distroPublicKey.withUnsafeBytes { key in
             sealed.withUnsafeBytes { sealedBuf in
-                syncSig.withUnsafeBytes { sigBuf in
-                    node.withUnsafeBytes { nodeBuf in
-                        retichat_propagation_build_sealed_upload(
-                            key.baseAddress?.assumingMemoryBound(to: UInt8.self), UInt32(distroPublicKey.count),
-                            sealedBuf.baseAddress?.assumingMemoryBound(to: UInt8.self), UInt32(sealed.count),
-                            sigBuf.baseAddress?.assumingMemoryBound(to: UInt8.self), UInt32(syncSig.count),
-                            withClaim ? 1 : 0,
-                            nodeBuf.baseAddress?.assumingMemoryBound(to: UInt8.self), UInt32(node.count),
-                            &outLen)
-                    }
+                node.withUnsafeBytes { nodeBuf in
+                    retichat_propagation_build_sealed_upload(
+                        key.baseAddress?.assumingMemoryBound(to: UInt8.self), UInt32(distroPublicKey.count),
+                        sealedBuf.baseAddress?.assumingMemoryBound(to: UInt8.self), UInt32(sealed.count),
+                        nodeBuf.baseAddress?.assumingMemoryBound(to: UInt8.self), UInt32(node.count),
+                        &outLen)
                 }
             }
         }
@@ -1208,25 +1207,20 @@ extension RetichatBridge {
 
     /// One upload of a message received direct for the node `node`: `sealed` and the
     /// sender's `stamp` unchanged while it meets the node's cost (a new stamp when the cost
-    /// has risen above it), the claim only when `withClaim`. BLOCKS while a stamp is mined:
+    /// has risen above it), in LXMF's two-element upload. BLOCKS while a stamp is mined:
     /// never on the main thread. Nil with the error slot set; nothing has left.
-    nonisolated func propagationBuildDirectUpload(distroPublicKey: Data, sealed: Data, stamp: Data, syncSig: Data,
-                                                  withClaim: Bool, node: Data) -> Data? {
+    nonisolated func propagationBuildDirectUpload(distroPublicKey: Data, sealed: Data, stamp: Data, node: Data) -> Data? {
         var outLen: UInt32 = 0
         let ptr = distroPublicKey.withUnsafeBytes { key in
             sealed.withUnsafeBytes { sealedBuf in
                 stamp.withUnsafeBytes { stampBuf in
-                    syncSig.withUnsafeBytes { sigBuf in
-                        node.withUnsafeBytes { nodeBuf in
-                            retichat_propagation_build_direct_upload(
-                                key.baseAddress?.assumingMemoryBound(to: UInt8.self), UInt32(distroPublicKey.count),
-                                sealedBuf.baseAddress?.assumingMemoryBound(to: UInt8.self), UInt32(sealed.count),
-                                stampBuf.baseAddress?.assumingMemoryBound(to: UInt8.self), UInt32(stamp.count),
-                                sigBuf.baseAddress?.assumingMemoryBound(to: UInt8.self), UInt32(syncSig.count),
-                                withClaim ? 1 : 0,
-                                nodeBuf.baseAddress?.assumingMemoryBound(to: UInt8.self), UInt32(node.count),
-                                &outLen)
-                        }
+                    node.withUnsafeBytes { nodeBuf in
+                        retichat_propagation_build_direct_upload(
+                            key.baseAddress?.assumingMemoryBound(to: UInt8.self), UInt32(distroPublicKey.count),
+                            sealedBuf.baseAddress?.assumingMemoryBound(to: UInt8.self), UInt32(sealed.count),
+                            stampBuf.baseAddress?.assumingMemoryBound(to: UInt8.self), UInt32(stamp.count),
+                            nodeBuf.baseAddress?.assumingMemoryBound(to: UInt8.self), UInt32(node.count),
+                            &outLen)
                     }
                 }
             }

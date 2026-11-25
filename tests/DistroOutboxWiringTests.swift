@@ -506,10 +506,10 @@ func theResourceWatchIsFinishedLastByEveryOutcomeAndDecidesNothing() {
           "the watch is fed, never asked to decide")
 }
 
-/// The distro sync proof (RFed SPEC §17.13; DISTRO-SYNC-PROOF-DESIGN.md §5.1, §5.4, §12.16): each
-/// owed message is sealed once, by the distro handle it was packed with, in the write that owes
-/// it; the build sends the proof only to the configured RFed's own lxmf.propagation.
-func anOwedMessageIsSealedOnceAndItsProofGoesOnlyToTheRfedsOwnNode() {
+/// The seal (RFed SPEC §17.13; DISTRO-SYNC-PROOF-DESIGN.md §5.1, §12.16): each owed message is
+/// sealed once, by the distro handle it was packed with, in the write that owes it; the build
+/// sends LXMF's two elements to any node, and no upload carries the Distro Sync proof now.
+func anOwedMessageIsSealedOnceAndEveryUploadOfItIsLxmfsTwoElements() {
     let pack = body(runtime, "private static func pack(", "}.value\n    }")
     check(count(pack, "bridge.distroSeal(distroHandle: signer, packed: packed)") == 1,
           "sealed once, with the handle that packed it, from the packed bytes")
@@ -531,14 +531,12 @@ func anOwedMessageIsSealedOnceAndItsProofGoesOnlyToTheRfedsOwnNode() {
               "\(name): both kinds are owed with their seal, in the one owe")
     }
     let build = body(runtime, "nonisolated(nonsending) func build(_ entry: OwedEntry)", "func upEdgeMark()")
-    check(build.contains("let how = UploadBuild.of(entry, node: node, rfedDerived: rfedDerived)"), "the build asks the gate")
-    check(build.contains("withClaim: withClaim, node: node)") && count(build, "propagationBuildSealedUpload(") == 1
-            && count(build, "propagationBuildUpload(") == 1,
-          "the claim goes only as the gate says; an unsealed entry goes the legacy way")
-    check(runtime.contains("rfedDerived: hash16(UserPreferences.shared.rfedDerivedLxmfPropagationHash)"),
-          "the RFed's own node is derived from its identity, never the override")
-    check(read("Retichat/Services/UserPreferences.swift").contains("var rfedDerivedLxmfPropagationHash: String {"),
-          "UserPreferences derives it")
+    check(build.contains("let how = UploadBuild.of(entry)"), "the build asks only whether the entry is sealed")
+    check(build.contains("propagationBuildSealedUpload(distroPublicKey: key, sealed: sealed, node: node)")
+            && count(build, "propagationBuildSealedUpload(") == 1 && count(build, "propagationBuildUpload(") == 1,
+          "a sealed entry goes from its sealed bytes; an unsealed entry goes the legacy way")
+    check(!code(runtime).contains("withClaim") && !code(bridge).contains("withClaim") && !header.contains("with_claim"),
+          "no upload carries the Distro Sync proof: no claim flag is left to set")
     // The proof is kept with the entry: the store maps it both ways, the model holds it.
     let rows = body(read("Retichat/Services/DistroChannelStores.swift"), "nonisolated enum DistroOutboxRows {", "/// The distro outbox's storage")
     check(count(rows, "sealed: entry.sealed, syncSig: entry.syncSig") == 1
@@ -601,7 +599,7 @@ let allTests: [(String, () -> Void)] = [
     ("the callbacks the library calls are the signatures Swift declares", theCallbacksTheLibraryCallsAreTheSignaturesSwiftDeclares),
     ("an upload only leaves on the link the stack holds and nothing is resent by the crate", anUploadOnlyLeavesOnTheLinkTheStackHoldsAndNothingIsResentByTheCrate),
     ("the Resource watch is finished last by every outcome and decides nothing", theResourceWatchIsFinishedLastByEveryOutcomeAndDecidesNothing),
-    ("an owed message is sealed once and its proof goes only to the RFed's own node", anOwedMessageIsSealedOnceAndItsProofGoesOnlyToTheRfedsOwnNode),
+    ("an owed message is sealed once and every upload of it is LXMF's two elements", anOwedMessageIsSealedOnceAndEveryUploadOfItIsLxmfsTwoElements),
 ]
 
 @main

@@ -88,8 +88,7 @@ enum RfedDerivedHashesTests {
         check(prefs.effectiveLxmfPropagationHash == "aabbccddeeff00112233445566778899",
               "whatever the node")
 
-        // The distro sync proof's gate (DISTRO-SYNC-PROOF-DESIGN.md §5.4): the RFed node's own
-        // lxmf.propagation, whatever the override, so an override never gets the claim.
+        // The RFed node's own lxmf.propagation, derived whatever the override says.
         check(prefs.rfedDerivedLxmfPropagationHash == stagingPropagation,
               "the RFed's own propagation is derived past the override", prefs.rfedDerivedLxmfPropagationHash)
         check(prefs.rfedDerivedLxmfPropagationHash != prefs.effectiveLxmfPropagationHash,

@@ -71,18 +71,21 @@
 //  copies"): a message this device took at its offline address, received
 //  direct from a sender over a mesh while it could not reach RFed. It is not
 //  D's own message but a sender's, already sealed, with the sender's stamp: the
-//  device uploads it as it came (`OwedEntry.stamp`) with its own Distro Sync
-//  proof, so RFed delivers it to the distro's other devices. Every rule above
-//  applies to it, with one order of its own (DESIGN_PRINCIPLES §5): at a
-//  coming-up it goes after the pull that coming-up starts (`onPulled`), and a
-//  pull or a live delivery that brings the message settles it instead
-//  (`onBrought`). Taken while the propagation link is up, it goes at once.
+//  device uploads it as it came (`OwedEntry.stamp`), so that it reaches the
+//  distro's other devices. Every rule above applies to it, with one order of its
+//  own (DESIGN_PRINCIPLES §5): at a coming-up it goes after the pull that
+//  coming-up starts (`onPulled`), and a pull or a live delivery that brings the
+//  message settles it instead (`onBrought`). Taken while the propagation link is
+//  up, it goes at once.
 //
-//  An entry may also carry the message sealed once, when it was owed, for the
-//  distro sync proof (RFed SPEC §17.13; DISTRO-SYNC-PROOF-DESIGN.md §5): every
-//  upload of it carries the same sealed bytes, and the proof only to the
-//  configured RFed's own propagation node (`UploadBuild`, the gate). Nothing in
-//  when or how often an entry is uploaded depends on it.
+//  An entry may also carry the message sealed once, when it was owed (RFed SPEC
+//  §17.13; DISTRO-SYNC-PROOF-DESIGN.md §5.1): every upload of it carries the same
+//  sealed bytes, in LXMF's two-element upload whatever the node, or as a Distro
+//  Sync message while the RFed node's rfed.link carries the propagation
+//  (`UploadBuild`). The Distro Sync proof, the third element that once went to the
+//  configured RFed's own propagation node, went with the old protocol: stock LXMF
+//  propagation drops any other envelope. Nothing in when or how often an entry is
+//  uploaded depends on it.
 //
 //  At most one upload of an entry is in flight at a time: while one has left and
 //  is not decided, no flush uploads it, on its link or on a newer one.
@@ -117,8 +120,7 @@ nonisolated enum OwedKind: String, Sendable {
 /// hash and `distroKey` D's public key (hex), so a sent copy is still encrypted
 /// to its own distro after the device gives that distro up. A channel entry adds
 /// `op`, `name` and `atMs`; a sent entry `toHex`. Both kinds may carry `sealed`
-/// and `syncSig` (RFed SPEC §17.13, James 2026-10-10 Q1: both kinds carry the
-/// proof).
+/// and `syncSig` (RFed SPEC §17.13, James 2026-10-10 Q1).
 nonisolated struct OwedEntry: Equatable, Sendable, CustomStringConvertible {
     let id: String
     let kind: OwedKind
@@ -131,13 +133,15 @@ nonisolated struct OwedEntry: Equatable, Sendable, CustomStringConvertible {
     var name: String? = nil
     var atMs: Int64? = nil
     var toHex: String? = nil
-    /// The message sealed for the distro sync proof, once, in the write that owed it
-    /// (DISTRO-SYNC-PROOF-DESIGN.md §5.1): `D_hash | D.encrypt(packed[16..])`, and
-    /// `syncSig`, D's Ed25519 signature over `"rfed.distro.sync" | 0x01 | D_hash |
-    /// SHA-256(sealed)`. Every upload of the entry carries these same bytes, never
-    /// encrypted again, so the node and RFed hold a re-upload under the same id. Nil
-    /// for an entry owed before entries were sealed, or one that could not be sealed:
-    /// it is built the legacy way and carries no proof (`UploadBuild`).
+    /// The message sealed once, in the write that owed it (DISTRO-SYNC-PROOF-DESIGN.md
+    /// §5.1): `D_hash | D.encrypt(packed[16..])`, and `syncSig`, D's Ed25519 signature
+    /// over `"rfed.distro.sync" | 0x01 | D_hash | SHA-256(sealed)`. Every upload of the
+    /// entry carries the same sealed bytes, never encrypted again, so the node and RFed
+    /// hold a re-upload under the same id. `syncSig` was the Distro Sync proof an upload
+    /// carried to the RFed node; that proof went with the old protocol, so the signature
+    /// is still made and stored with the entry, but no upload sends it. Nil for an entry
+    /// owed before entries were sealed, or one that could not be sealed: it is built the
+    /// legacy way (`UploadBuild`).
     var sealed: Data? = nil
     var syncSig: Data? = nil
     /// A message received direct (RFed SPEC §17.15, `.direct`) has no `packed` of its own
@@ -157,29 +161,27 @@ nonisolated struct OwedEntry: Equatable, Sendable, CustomStringConvertible {
     var description: String { "OwedEntry(\(id), \(label))" }
 }
 
-/// How the upload of an owed entry is built for the propagation node `node`
-/// (DISTRO-SYNC-PROOF-DESIGN.md §5.2, §5.4). Decided at each build, so a sent copy
-/// owed to a distro the device has since given up still goes sealed, with its proof.
+/// How the upload of an owed entry is built (DISTRO-SYNC-PROOF-DESIGN.md §5.2).
+/// Decided at each build, so a sent copy owed to a distro the device has since given
+/// up still goes sealed.
 nonisolated enum UploadBuild: Equatable, Sendable {
     /// Owed before entries were sealed, or not sealed: the packed message encrypted to
     /// the entry's distro anew each time, in LXMF's two-element upload, with no proof
     /// (RFed wakes the distro's devices for it, as before).
     case legacy
-    /// The stored sealed bytes, stamped anew; with the distro sync proof only when
-    /// `withClaim`.
-    case sealed(withClaim: Bool)
+    /// The stored sealed bytes, stamped anew: LXMF's two-element upload whatever the
+    /// node, or a Distro Sync message while the RFed node's rfed.link carries the
+    /// propagation (`FFIPropagationPort.build`). No upload carries the Distro Sync proof
+    /// (`syncSig`) now: stock LXMF propagation, which the RFed node runs too, drops an
+    /// envelope that is not exactly two elements (LXMRouter.py) while the transfer is
+    /// still proved, so the message would be lost there without a word.
+    case sealed
 
-    /// The gate is mandatory (§5.4): the proof goes only to the configured RFed's own
-    /// `lxmf.propagation`, `rfedDerived` (`UserPreferences.rfedDerivedLxmfPropagationHash`).
-    /// Any other node, a Settings override (a Python or LXMF-rust lxmd, another RFed, a
-    /// hash typed in), gets LXMF's two-element upload: LXMF ignores a Resource whose
-    /// envelope is not exactly two elements (LXMRouter.py), so the message would be lost
-    /// there without a word. An RFed that predates the proof reads only the first two
-    /// elements and stores the message as it always did.
-    static func of(_ entry: OwedEntry, node: Data, rfedDerived: Data?) -> UploadBuild {
+    /// Sealed when the entry has its sealed bytes and its signature, the legacy way
+    /// otherwise. The node it goes to does not enter into it.
+    static func of(_ entry: OwedEntry) -> UploadBuild {
         guard entry.sealed != nil, entry.syncSig != nil else { return .legacy }
-        guard let rfedDerived, rfedDerived.count == 16, node.count == 16 else { return .sealed(withClaim: false) }
-        return .sealed(withClaim: node == rfedDerived)
+        return .sealed
     }
 }
 

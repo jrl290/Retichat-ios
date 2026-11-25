@@ -75,7 +75,6 @@ nonisolated struct DistroOutboxFailure: Error, LocalizedError {
 nonisolated final class FFIPropagationPort: PropagationPort, @unchecked Sendable {
     private let lock = NSLock()
     private var current: Data?
-    private var rfedDerived: Data?
     /// The RFed node's rfed.link the uploads go on, while it carries the propagation.
     private var rfedLink: (dest: Data, node: String)?
     private let bridge: RetichatBridge
@@ -84,15 +83,10 @@ nonisolated final class FFIPropagationPort: PropagationPort, @unchecked Sendable
         self.bridge = bridge
     }
 
-    /// The propagation node this device uploads to, or nil when none is known, and the
-    /// configured RFed's own lxmf.propagation hash, derived from its identity whatever the
-    /// Settings override says (`UserPreferences.rfedDerivedLxmfPropagationHash`), or nil when
-    /// no RFed is configured. The distro sync proof goes only when the two are the same node
-    /// (DISTRO-SYNC-PROOF-DESIGN.md §5.4).
-    func setNode(_ node: Data?, rfedDerived: Data?) {
+    /// The propagation node this device uploads to, or nil when none is known.
+    func setNode(_ node: Data?) {
         lock.lock(); defer { lock.unlock() }
         current = node
-        self.rfedDerived = rfedDerived
     }
 
     func node() -> Data? {
@@ -115,30 +109,25 @@ nonisolated final class FFIPropagationPort: PropagationPort, @unchecked Sendable
     /// The destination whose link the uploads go on, and whose link events the outbox follows.
     func linkDest() -> Data? { carrier()?.dest ?? node() }
 
-    private func nodeAndRfed() -> (node: Data?, rfedDerived: Data?) {
-        lock.lock(); defer { lock.unlock() }
-        return (current, rfedDerived)
-    }
-
     func held() -> HeldLink? {
         guard let dest = linkDest(), let link = bridge.propagationLink(node: dest) else { return nil }
         return HeldLink(id: link.id, active: link.active)
     }
 
-    /// The upload of `entry` for the node it goes to now. A sealed entry is built from its
-    /// own sealed bytes, with its distro sync proof only for the configured RFed's own
-    /// lxmf.propagation (three elements); any other node, a Settings override among them,
-    /// gets LXMF's two, since LXMF drops an envelope of any other length (RFed SPEC §17.13,
-    /// DISTRO-SYNC-PROOF-DESIGN.md §5.4). Both kinds carry it (James, 2026-10-10, Q1),
-    /// so a sent copy owed to a distro the device has since given up still goes with its
-    /// claim. An entry owed without a seal is built the legacy way.
+    /// The upload of `entry` for the node it goes to now. Off the RFed node's rfed.link, a
+    /// sealed entry is built from its own sealed bytes, in LXMF's two elements whatever the
+    /// node. The Distro Sync proof, the third element the configured RFed's own
+    /// lxmf.propagation once got, went with the old protocol: stock LXMF propagation drops an
+    /// envelope of any other length, so the `syncSig` stored with the entry is not sent. Both
+    /// kinds are sealed (James, 2026-10-10, Q1), so a sent copy owed to a distro the device
+    /// has since given up still goes sealed. An entry owed without a seal is built the legacy
+    /// way.
     nonisolated(nonsending) func build(_ entry: OwedEntry) async throws -> Data {
-        let (node, rfedDerived) = nodeAndRfed()
-        guard let node else { throw DistroOutboxFailure(message: "no propagation node is configured") }
+        guard let node = node() else { throw DistroOutboxFailure(message: "no propagation node is configured") }
         guard let key = Data(hexString: entry.distroKey), key.count == 64 else {
             throw DistroOutboxFailure(message: "the distro's key is not 64 bytes of hex")
         }
-        let how = UploadBuild.of(entry, node: node, rfedDerived: rfedDerived)
+        let how = UploadBuild.of(entry)
         // On the RFed node's link a sealed entry is a Distro Sync message
         // (RFed-spec-next RFed.md §5.5): the mark, the message as LXMF would
         // upload it (its Distro Address, then its encrypted part: the sealed
@@ -166,18 +155,16 @@ nonisolated final class FFIPropagationPort: PropagationPort, @unchecked Sendable
         return try await Task.detached(priority: .utility) { () throws -> Data in
             let upload: Data?
             switch how {
-            case .sealed(let withClaim) where direct:
+            case .sealed where direct:
                 // A message received direct (RFed SPEC §17.15) goes as it came: the sender's sealed
                 // message and stamp, which a new one replaces only when the node's cost has risen above it.
-                guard let sealed, let syncSig, let stamp else {
+                guard let sealed, syncSig != nil, let stamp else {
                     throw DistroOutboxFailure(message: "a message received direct is kept with its sealed bytes, sync signature and the sender's stamp")
                 }
-                upload = bridge.propagationBuildDirectUpload(distroPublicKey: key, sealed: sealed, stamp: stamp, syncSig: syncSig,
-                                                             withClaim: withClaim, node: node)
-            case .sealed(let withClaim):
-                guard let sealed, let syncSig else { throw DistroOutboxFailure(message: "the sealed entry lost its seal") }
-                upload = bridge.propagationBuildSealedUpload(distroPublicKey: key, sealed: sealed, syncSig: syncSig,
-                                                             withClaim: withClaim, node: node)
+                upload = bridge.propagationBuildDirectUpload(distroPublicKey: key, sealed: sealed, stamp: stamp, node: node)
+            case .sealed:
+                guard let sealed, syncSig != nil else { throw DistroOutboxFailure(message: "the sealed entry lost its seal") }
+                upload = bridge.propagationBuildSealedUpload(distroPublicKey: key, sealed: sealed, node: node)
             case .legacy:
                 upload = bridge.propagationBuildUpload(distroPublicKey: key, packed: packed, node: node)
             }
@@ -408,15 +395,13 @@ final class DistroOutboxRuntime: ObservableObject {
     }
 
     /// The propagation node: the Settings override, else the RFed node's own
-    /// lxmf.propagation (UserPreferences.effectiveLxmfPropagationHash); and the RFed node's own
-    /// lxmf.propagation whatever the override says (UserPreferences.rfedDerivedLxmfPropagationHash),
-    /// the one node the distro sync proof goes to (DISTRO-SYNC-PROOF-DESIGN.md §5.4).
+    /// lxmf.propagation (UserPreferences.effectiveLxmfPropagationHash).
     private func refreshNode() {
         func hash16(_ hex: String) -> Data? {
             Data(hexString: hex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()).flatMap { $0.count == 16 ? $0 : nil }
         }
         let node = hash16(UserPreferences.shared.effectiveLxmfPropagationHash)
-        port.setNode(node, rfedDerived: hash16(UserPreferences.shared.rfedDerivedLxmfPropagationHash))
+        port.setNode(node)
         // While the router's propagation goes on the RFed node's rfed.link, so do the uploads
         // (RfedPropagationCarrier): the backup's while it is activated (RFed-spec-next RFed.md §7.3).
         let rfedNode = UserPreferences.shared.rfedNodeInUse.lowercased()
@@ -642,9 +627,10 @@ final class DistroOutboxRuntime: ObservableObject {
     /// message to `distro`, and the sender's `stamp`, with its LXMF hash `msgHash` as the
     /// unwrap read it. It is owed to RFed as a sent copy is (DESIGN_PRINCIPLES §3; James,
     /// 2026-11-17: "like sent copies"): signed for the Distro Sync proof once, now, with
-    /// `signer`, the distro handle that opened it, then kept until the node proves it and
-    /// uploaded as it came, after the pull at the next coming-up unless that pull brings it.
-    /// Never throws.
+    /// `signer`, the distro handle that opened it (the signature is stored with the entry,
+    /// though no upload sends it since the old protocol went), then kept until the node
+    /// proves it and uploaded as it came, after the pull at the next coming-up unless that
+    /// pull brings it. Never throws.
     func oweDirect(distro: DistroInfo, signer: UInt64, msgHash: String, sealed: Data, stamp: Data) async {
         guard let outbox = ensureOutbox() else { return }
         refreshNode()

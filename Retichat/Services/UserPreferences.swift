@@ -276,11 +276,9 @@ final class UserPreferences {
     }
 
     /// The RFed node's own lxmf.propagation, derived from the RFed identity in use whatever
-    /// the Settings override says, or "" when it cannot be derived. The one node the distro
-    /// sync proof goes to: its three-element upload is for RFed alone, and any other node, an
-    /// override among them, gets LXMF's two (RFed SPEC §17.13; DISTRO-SYNC-PROOF-DESIGN.md
-    /// §5.4). The node in use is the backup node while the backup is activated
-    /// (RFed-spec-next RFed.md §7.3: LXMF goes to the node this device is linked to).
+    /// the Settings override says, or "" when it cannot be derived. The node in use is the
+    /// backup node while the backup is activated (RFed-spec-next RFed.md §7.3: LXMF goes to
+    /// the node this device is linked to).
     var rfedDerivedLxmfPropagationHash: String {
         Self.rnsDestHash(identityHashHex: rfedNodeInUse,
                          app: "lxmf", aspects: ["propagation"]) ?? ""

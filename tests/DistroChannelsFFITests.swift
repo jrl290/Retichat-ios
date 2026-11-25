@@ -529,19 +529,15 @@ func aSealIsRefusedForAMessageNotToItsDistroOrWithNoDistro() {
     check(bridge.distroSeal(distroHandle: distro.handle, packed: Data([1, 2, 3])) == nil, "nor what is no message")
 }
 
-func aSealedUploadIsNotBuiltForANodeWhoseAnnounceWasNotHeardWithOrWithoutTheClaim() {
+func aSealedUploadIsNotBuiltForANodeWhoseAnnounceWasNotHeard() {
     let distro = newIdentity()
     guard let packed = packedMessage(from: distro, to: distro.delivery),
           let sealed = bridge.distroSeal(distroHandle: distro.handle, packed: packed) else { check(false, "sealed"); return }
     let node = Data(repeating: 0x44, count: 16)
-    for withClaim in [true, false] {
-        check(bridge.propagationBuildSealedUpload(distroPublicKey: distro.publicKey, sealed: sealed.sealed, syncSig: sealed.syncSig,
-                                                  withClaim: withClaim, node: node) == nil,
-              "no stamp cost is known for a node that was not heard (claim \(withClaim))")
-        check(bridge.rnsLastError()?.contains("not known") == true, "and it says so: \(bridge.rnsLastError() ?? "nil")")
-    }
-    check(bridge.propagationBuildSealedUpload(distroPublicKey: distro.publicKey, sealed: sealed.sealed, syncSig: sealed.syncSig,
-                                              withClaim: true, node: Data([1, 2, 3])) == nil,
+    check(bridge.propagationBuildSealedUpload(distroPublicKey: distro.publicKey, sealed: sealed.sealed, node: node) == nil,
+          "no stamp cost is known for a node that was not heard")
+    check(bridge.rnsLastError()?.contains("not known") == true, "and it says so: \(bridge.rnsLastError() ?? "nil")")
+    check(bridge.propagationBuildSealedUpload(distroPublicKey: distro.publicKey, sealed: sealed.sealed, node: Data([1, 2, 3])) == nil,
           "a node that is not 16 bytes is refused")
 }
 
@@ -570,7 +566,7 @@ let allTests: [(String, () -> Void)] = [
     ("the unwrap's fields are the bytes the reader takes", theUnwrapsFieldsAreTheBytesTheReaderTakes),
     ("a message is sealed through the bridge for its distro, and the proof is D's signature over the sealed bytes", aMessageIsSealedThroughTheBridgeForItsDistroAndTheProofIsDsSignatureOverTheSealedBytes),
     ("a seal is refused for a message not to its distro, or with no distro", aSealIsRefusedForAMessageNotToItsDistroOrWithNoDistro),
-    ("a sealed upload is not built for a node whose announce was not heard, with or without the claim", aSealedUploadIsNotBuiltForANodeWhoseAnnounceWasNotHeardWithOrWithoutTheClaim),
+    ("a sealed upload is not built for a node whose announce was not heard", aSealedUploadIsNotBuiltForANodeWhoseAnnounceWasNotHeard),
     ("the up-edge mark is Transport's count, and nothing came up since it with no stack", theUpEdgeMarkIsTransportsCountAndNothingCameUpSinceItWithNoStack),
 ]
 

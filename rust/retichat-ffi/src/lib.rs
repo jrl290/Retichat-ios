@@ -1324,36 +1324,31 @@ fn propagation_node_stamp_cost(node: &[u8]) -> Result<u32, String> {
 /// Build the propagation upload of an entry sealed when it was owed (`retichat_distro_seal`) for
 /// the node `node` (16 bytes): `sealed` exactly as stored, never encrypted again, stamped for the
 /// node's cost (read from its announce; unknown is an error, and the node's path is requested), with
-/// the timebase now (RFed SPEC §17.13; DISTRO-SYNC-PROOF-DESIGN.md §5.2). With `with_claim` non-zero
-/// it carries the distro sync proof `[id, distro_public_key, sig]`, so RFed delivers it to the
-/// distro's devices without waking them; the caller sets it only when `node` is the configured
-/// RFed's own `lxmf.propagation` (the gate, §5.4): any other node gets LXMF's two-element upload,
-/// which every LXMF propagation node reads. A stored proof that does not hold for this message is
-/// not sent: the upload goes without it, and that is logged as an error. BLOCKS while the stamp is
-/// mined: never on the main thread. Heap bytes (free with `rns_free_bytes`), or NULL with
-/// `rns_last_error` and nothing sent. As Retichat-android's `nativePropagationBuildSealedUpload`.
+/// the timebase now (RFed SPEC §17.13; DISTRO-SYNC-PROOF-DESIGN.md §5.2), in LXMF's two-element
+/// upload, which every LXMF propagation node reads. It carries no distro sync proof: that third
+/// element went with the old protocol, since stock LXMF propagation drops an envelope of any other
+/// length, so the signature stored with the entry is not sent. `sealed` must be addressed to the
+/// `lxmf.delivery` of `distro_public_key`. BLOCKS while the stamp is mined: never on the main thread. Heap bytes
+/// (free with `rns_free_bytes`), or NULL with `rns_last_error` and nothing sent. As
+/// Retichat-android's `nativePropagationBuildSealedUpload`.
 #[no_mangle]
 pub extern "C" fn retichat_propagation_build_sealed_upload(
     distro_public_key: *const u8,
     key_len: u32,
     sealed: *const u8,
     sealed_len: u32,
-    sig: *const u8,
-    sig_len: u32,
-    with_claim: i32,
     node: *const u8,
     node_len: u32,
     out_len: *mut u32,
 ) -> *mut u8 {
-    let key = slice_from_raw(distro_public_key, key_len);
     let sealed = slice_from_raw(sealed, sealed_len);
-    let sig = slice_from_raw(sig, sig_len);
     let node = slice_from_raw(node, node_len);
     let cost = match propagation_node_stamp_cost(&node) {
         Ok(cost) => cost,
         Err(e) => return emit_error(out_len, e),
     };
-    match distro_outbox::build_sealed_propagation_upload(&key, &sealed, &sig, with_claim != 0, cost) {
+    let key = slice_from_raw(distro_public_key, key_len);
+    match distro_outbox::build_sealed_propagation_upload(&key, &sealed, cost) {
         Ok(bytes) => emit_buffer(bytes, out_len),
         Err(e) => emit_error(out_len, e),
     }
@@ -1981,9 +1976,9 @@ pub extern "C" fn retichat_distro_direct_sign(distro_handle: u64, sealed: *const
 /// One upload of a message received direct (RFed SPEC §17.15) for the node `node` (16 bytes):
 /// `sealed` and the sender's `stamp` unchanged while it meets the node's cost (read from its
 /// announce as `retichat_propagation_build_sealed_upload` reads it), a new stamp when the cost has
-/// risen above it, and the claim only when `with_claim` is non-zero. BLOCKS while a stamp is
-/// mined: never on the main thread. Heap bytes (free with `rns_free_bytes`), or NULL with
-/// `rns_last_error` and nothing sent. As Retichat-android's `nativePropagationBuildDirectUpload`.
+/// risen above it, in LXMF's two-element upload. BLOCKS while a stamp is mined: never on the main
+/// thread. Heap bytes (free with `rns_free_bytes`), or NULL with `rns_last_error` and nothing sent.
+/// As Retichat-android's `nativePropagationBuildDirectUpload`.
 #[no_mangle]
 pub extern "C" fn retichat_propagation_build_direct_upload(
     distro_public_key: *const u8,
@@ -1992,9 +1987,6 @@ pub extern "C" fn retichat_propagation_build_direct_upload(
     sealed_len: u32,
     stamp: *const u8,
     stamp_len: u32,
-    sig: *const u8,
-    sig_len: u32,
-    with_claim: i32,
     node: *const u8,
     node_len: u32,
     out_len: *mut u32,
@@ -2002,13 +1994,12 @@ pub extern "C" fn retichat_propagation_build_direct_upload(
     let key = slice_from_raw(distro_public_key, key_len);
     let sealed = slice_from_raw(sealed, sealed_len);
     let stamp = slice_from_raw(stamp, stamp_len);
-    let sig = slice_from_raw(sig, sig_len);
     let node = slice_from_raw(node, node_len);
     let cost = match propagation_node_stamp_cost(&node) {
         Ok(cost) => cost,
         Err(e) => return emit_error(out_len, e),
     };
-    match distro_outbox::build_direct_upload(&key, &sealed, &stamp, &sig, with_claim != 0, cost) {
+    match distro_outbox::build_direct_upload(&key, &sealed, &stamp, cost) {
         Ok(bytes) => emit_buffer(bytes, out_len),
         Err(e) => emit_error(out_len, e),
     }
@@ -3007,50 +2998,39 @@ mod distro_outbox_bridge_tests {
     }
 
     /// The sealed build through the C API: a node not heard is an error (and its path is asked for),
-    /// as the legacy build; once heard, `with_claim` 1 gives the three-element upload whose claim RFed
-    /// accepts and 0 the two-element one, both carrying the stored sealed bytes unchanged.
+    /// as the legacy build; once heard, LXMF's two-element upload, with no claim, carrying the stored
+    /// sealed bytes unchanged.
     #[test]
-    fn a_sealed_upload_carries_the_claim_only_when_asked_and_a_node_not_heard_is_an_error() {
+    fn a_sealed_upload_is_two_elements_and_a_node_not_heard_is_an_error() {
         let (identity, delivery, key) = distro();
         let msg = message_with(identity, &delivery, "a sent copy");
         let packed = pack(msg);
-        let (sig, sealed) = seal(identity, &packed).unwrap();
+        let (_sig, sealed) = seal(identity, &packed).unwrap();
 
-        let build = |node: &[u8; 16], with_claim: i32| {
+        let build = |node: &[u8; 16]| {
             let mut len = 0u32;
             let ptr = retichat_propagation_build_sealed_upload(
-                key.as_ptr(), key.len() as u32, sealed.as_ptr(), sealed.len() as u32, sig.as_ptr(), sig.len() as u32,
-                with_claim, node.as_ptr(), 16, &mut len,
+                key.as_ptr(), key.len() as u32, sealed.as_ptr(), sealed.len() as u32, node.as_ptr(), 16, &mut len,
             );
             if ptr.is_null() { None } else { Some(take(ptr, len)) }
         };
         let unheard = [0x7bu8; 16];
-        assert!(build(&unheard, 1).is_none());
+        assert!(build(&unheard).is_none());
         assert!(rns::take_error().unwrap_or_default().contains("not known"));
 
         let heard = [0x7cu8; 16];
         let node_identity = Identity::new(true);
         Identity::remember_destination(&heard, &node_identity.get_public_key().unwrap(), Some(node_app_data(0))).unwrap();
-        for (with_claim, elements) in [(1, 3usize), (0, 2)] {
-            let upload = build(&heard, with_claim).expect("an upload");
-            let rmpv::Value::Array(items) = rmpv::decode::read_value(&mut &upload[..]).unwrap() else { panic!("an array") };
-            assert_eq!(items.len(), elements, "with_claim {with_claim}");
-            let rmpv::Value::Array(ref messages) = items[1] else { panic!("messages") };
-            let rmpv::Value::Binary(ref data) = messages[0] else { panic!("a bin") };
-            assert_eq!(&data[..data.len() - 32], &sealed[..], "the stored sealed bytes, never encrypted again");
-            if elements == 3 {
-                let claims = lxmf_rust::distro::decode_sync_extension(&items[2], 1);
-                assert_eq!(claims.by_id.len(), 1);
-                let claim = claims.by_id.values().next().unwrap();
-                let transient_id = lxmf_rust::distro::sync_transient_id(&sealed);
-                assert!(lxmf_rust::distro::verify_sync_claim(claim, &transient_id, &sealed).is_ok(), "RFed accepts the claim");
-            }
-        }
+        let upload = build(&heard).expect("an upload");
+        let rmpv::Value::Array(items) = rmpv::decode::read_value(&mut &upload[..]).unwrap() else { panic!("an array") };
+        assert_eq!(items.len(), 2, "LXMF's two elements, with no claim");
+        let rmpv::Value::Array(ref messages) = items[1] else { panic!("messages") };
+        let rmpv::Value::Binary(ref data) = messages[0] else { panic!("a bin") };
+        assert_eq!(&data[..data.len() - 32], &sealed[..], "the stored sealed bytes, never encrypted again");
         // A node that is not 16 bytes is an error too.
         let mut len = 0u32;
         let ptr = retichat_propagation_build_sealed_upload(
-            key.as_ptr(), key.len() as u32, sealed.as_ptr(), sealed.len() as u32, sig.as_ptr(), sig.len() as u32,
-            1, heard.as_ptr(), 15, &mut len,
+            key.as_ptr(), key.len() as u32, sealed.as_ptr(), sealed.len() as u32, heard.as_ptr(), 15, &mut len,
         );
         assert!(ptr.is_null());
         assert_eq!(len, 0);
@@ -3080,7 +3060,7 @@ mod distro_outbox_bridge_tests {
             "uint8_t *retichat_group_unpack_packed(const uint8_t *packed, uint32_t packed_len, uint32_t *out_len);",
             "int32_t retichat_message_set_retichat_statuses(uint64_t msg, const uint8_t *elements, uint32_t elements_len);",
             "uint8_t *retichat_distro_seal(uint64_t distro_handle, const uint8_t *packed, uint32_t packed_len, uint32_t *out_len);",
-            "uint8_t *retichat_propagation_build_sealed_upload(const uint8_t *distro_public_key, uint32_t key_len, const uint8_t *sealed, uint32_t sealed_len, const uint8_t *sig, uint32_t sig_len, int32_t with_claim, const uint8_t *node, uint32_t node_len, uint32_t *out_len);",
+            "uint8_t *retichat_propagation_build_sealed_upload(const uint8_t *distro_public_key, uint32_t key_len, const uint8_t *sealed, uint32_t sealed_len, const uint8_t *node, uint32_t node_len, uint32_t *out_len);",
             "uint64_t retichat_interface_up_mark(void);",
             "int32_t retichat_interface_came_up_since(uint64_t mark);",
             "int32_t retichat_message_set_distro_group_sync(uint64_t msg, const char *sync_json, const char *d_hex, const char *device_hex);",
@@ -3088,7 +3068,7 @@ mod distro_outbox_bridge_tests {
             assert!(flat.contains(declaration), "the header lacks: {declaration}");
         }
         let _: extern "C" fn(u64, *const u8, u32, *mut u32) -> *mut u8 = retichat_distro_seal;
-        let _: extern "C" fn(*const u8, u32, *const u8, u32, *const u8, u32, i32, *const u8, u32, *mut u32) -> *mut u8 =
+        let _: extern "C" fn(*const u8, u32, *const u8, u32, *const u8, u32, *mut u32) -> *mut u8 =
             retichat_propagation_build_sealed_upload;
         let _: extern "C" fn() -> u64 = retichat_interface_up_mark;
         let _: extern "C" fn(u64) -> i32 = retichat_interface_came_up_since;
