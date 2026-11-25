@@ -239,7 +239,7 @@ func testOnlyAVersion3NodeThatTakesBackupsOtherThanHomeIsTaken() async {
         await settle()
         check(core.backup.isEmpty && ops.steps.isEmpty, "\(why) is not taken")
     }
-    // None named, a refusal, no answer: nothing; home is asked again at its next hello.
+    // None named, a refusal, no answer: nothing; home is asked again at the next start (§7.3).
     let answers: [[String: Any]] = [["ok": true, "link": NSNull()], ["ok": false, "reason": "no answer"]]
     for answer in answers {
         let (core, ops) = backup { $0.backupAnswer = answer }
@@ -247,7 +247,11 @@ func testOnlyAVersion3NodeThatTakesBackupsOtherThanHomeIsTaken() async {
         await settle()
         core.helloOutcome(node: A, accepted: true, reason: nil, active: true)
         await settle()
-        check(ops.asks == [A, A] && core.backup.isEmpty, "nothing named: asked again at home's next hello (\(ops.asks))")
+        check(ops.asks == [A], "nothing named: not asked again at a later hello of the same run (\(ops.asks))")
+        core.started()
+        core.helloOutcome(node: A, accepted: true, reason: nil, active: true)
+        await settle()
+        check(ops.asks == [A, A] && core.backup.isEmpty, "asked again at the next start (\(ops.asks))")
     }
     // Backup off, or Automatic Backup Node off: home is not asked.
     let off: [(FakeOps) -> Void] = [{ $0.backupOn = false }, { $0.automatic = false }]
@@ -287,14 +291,18 @@ func testNoBackupGivesUpTheBackupAndClearsTheChoice() async {
     check(Array(ops.steps.prefix(3)) == ["hello b silent", "forget b in place of the hello", "close b"],
           "/forget goes in place of the refused hello, then the link closes (\(ops.steps))")
     check(core.kept.givenUp.isEmpty, "nothing owed there after it")
-    check(ops.asks == [A] && core.backup.isEmpty,
-          "home is asked again at once, and the node that refused is not taken again in this run, named again (\(ops.asks))")
+    check(ops.asks.isEmpty, "home is asked at the next start, not at once (\(ops.asks))")
+    core.askHomeIfWanted()
+    await settle()
+    check(ops.asks == [A] && core.backup.isEmpty, "the node that refused is not taken again in this run, named again")
+    core.started()
     ops.steps = []
     ops.held[LC] = heardNode(C, link: LC, hops: 2)
     ops.backupAnswer = ["ok": true, "link": LC]
     core.helloOutcome(node: A, accepted: true, reason: nil, active: true)
     await settle()
-    check(core.backup == C && ops.steps == ["hello c silent"], "another node named is taken, and brought in step (\(ops.steps))")
+    check(ops.asks == [A, A] && core.backup == C && ops.steps == ["hello c silent"],
+          "at the next start home is asked, and the node it names is taken and brought in step (\(ops.steps))")
 
     let (chosen, userOps) = backup(inStep(at: D, lists: FakeOps().lists, now: 2_000_000)) { $0.automatic = false; $0.chosen = D }
     userOps.lists.distros = []
@@ -683,6 +691,8 @@ func testABackupThatServedGivenUpSaysAnActiveHello() async {
 @MainActor
 func testAnotherHomeGivesUpTheOldHomeAtTheNextStartWithAnActiveHello() async {
     let (core, ops) = backup(inStep(at: B, lists: FakeOps().lists, now: 2_000_000))
+    ops.automatic = false
+    ops.chosen = B
     ops.home = E
     core.settingsApplied(oldHome: A, oldBackup: B, stackRunning: false)
     check(ops.steps.isEmpty && core.kept.givenUp == [A: true], "the stack restarts: the old home is owed its /forget")
@@ -692,6 +702,18 @@ func testAnotherHomeGivesUpTheOldHomeAtTheNextStartWithAnActiveHello() async {
     await accept(core, ops, A)
     check(ops.steps == ["hello a active", "pull a", "forget a", "close a"],
           "the pull before /forget, then the link closed and no hello there again (\(ops.steps))")
+}
+
+@MainActor
+func testAHomeChangeDropsTheNodeNamedAndAsksTheNewHome() async {
+    let (core, ops) = backup(inStep(at: B, lists: FakeOps().lists, now: 2_000_000))
+    ops.home = E
+    ops.backupAnswer = ["ok": true, "link": LC]
+    ops.held[LC] = heardNode(C, link: LC)
+    core.settingsApplied(oldHome: A, oldBackup: B, stackRunning: true)
+    await settle()
+    check(core.kept.givenUp == [A: true, B: false], "the old home and the node it named are given up (\(core.kept.givenUp))")
+    check(ops.asks == [E] && core.backup == C, "the new home is asked, and the node it names is the backup (\(ops.asks))")
 }
 
 @MainActor
@@ -903,6 +925,7 @@ enum RfedBackupTests {
         await testAGivenUpNodeThatCannotBeReachedIsLeftToExpire()
         await testABackupThatServedGivenUpSaysAnActiveHello()
         await testAnotherHomeGivesUpTheOldHomeAtTheNextStartWithAnActiveHello()
+        await testAHomeChangeDropsTheNodeNamedAndAsksTheNewHome()
         await testHomeBecomingTheBackupIsNotGivenUp()
         testSettingsState()
         testTheWiring()

@@ -345,13 +345,14 @@ final class RfedBackupCore {
         kept.homeHeardAt = ops.now
         keep()
         guard ok else { return }
+        let first = !homeAnswered
         homeAnswered = true
         if serving {
             serving = false
             ops.log("back: home answered; home is the node in use again, and after its run the backup's hello is silent")
             ops.nodesChanged()
         }
-        askHomeIfWanted()
+        if first { askHomeIfWanted() }
     }
 
     /// `node`'s link went down: nothing said on it is in flight any more,
@@ -571,11 +572,12 @@ final class RfedBackupCore {
     /// enables automatic backup node". A phone drops the announces it did not
     /// ask for, so it cannot pick the nearest node that offers backup itself.
     /// With backup and "Automatic Backup Node" on and no node named, home is
-    /// asked (`/backup`) after each hello it accepts, after Settings change,
-    /// and after the backup answered `no_backup`; not while the backup
-    /// serves. One request at a time; one that fails waits for the next
-    /// hello. The node named is taken once Reticulum holds its announce, at
-    /// once or with the path response asked for.
+    /// asked (`/backup`, RFed.md §7.2, item 25) at the first hello it accepts
+    /// after a start, and after Settings change home or the backup; not
+    /// while the backup serves. One request at a time; after one that names
+    /// none or fails, home is asked again at the next start. The node named
+    /// is taken once Reticulum holds its announce, at once or with the path
+    /// response asked for.
     func askHomeIfWanted() {
         guard ops.backupOn, ops.automatic, kept.automatic.isEmpty, !serving, !askingHome else { return }
         askingHome = true
@@ -585,11 +587,11 @@ final class RfedBackupCore {
             askingHome = false
             guard asked == home else { return }
             guard answer["ok"] as? Bool == true else {
-                ops.log("home \(asked.prefix(8)) named no backup node (\(answer["reason"] as? String ?? "unreadable")); asked again at its next hello")
+                ops.log("home \(asked.prefix(8)) named no backup node (\(answer["reason"] as? String ?? "unreadable")); asked again at the next start")
                 return
             }
             guard let link = (answer["link"] as? String).map(Self.normal), link.count == 32 else {
-                ops.log("home \(asked.prefix(8)) knows no node to name as the backup; asked again at its next hello")
+                ops.log("home \(asked.prefix(8)) knows no node to name as the backup; asked again at the next start")
                 return
             }
             named = link
@@ -604,8 +606,8 @@ final class RfedBackupCore {
 
     /// The node home named, as its announce says: taken as the backup when it
     /// is of this standard, takes backups, is not home and did not answer
-    /// `no_backup` in this run; then brought in step. Kept until home, or the
-    /// backup settings, change, or it answers `no_backup`.
+    /// `no_backup` in this run; then brought in step. Kept until the user
+    /// changes home or the backup settings, or it answers `no_backup`.
     private func take(node: String, usable: Bool, offersBackup: Bool, hops: Int?) {
         named = nil
         let node = Self.normal(node)
@@ -648,7 +650,6 @@ final class RfedBackupCore {
         keep()
         forgetWithoutHello(node)
         ops.nodesChanged()
-        askHomeIfWanted()
     }
 
     private func forgetWithoutHello(_ node: String) {
@@ -667,13 +668,13 @@ final class RfedBackupCore {
     /// `oldBackup`. A node given up (another home or backup, backup off) gets
     /// its hello, active or silent as it was there, the pull, then `/forget`
     /// (§7.3); one that is home or the backup again is not given up. The
-    /// node home named is dropped when backup or "Automatic Backup Node" is
-    /// off, or it is home now: switched on again, home is asked again. With
+    /// node home named is dropped when home changed, or backup or "Automatic
+    /// Backup Node" is off: the home node in use is asked again. With
     /// `stackRunning` false (the stack restarts) the next start does it.
     func settingsApplied(oldHome: String, oldBackup: String, stackRunning: Bool) {
         let (oldHome, oldBackup) = (Self.normal(oldHome), Self.normal(oldBackup))
         named = nil
-        if !ops.backupOn || !ops.automatic || kept.automatic == home { kept.automatic = "" }
+        if oldHome != home || !ops.backupOn || !ops.automatic { kept.automatic = "" }
         let newBackup = backup
         var givingUp: [String] = []
         if oldBackup != newBackup {
