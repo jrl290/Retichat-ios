@@ -15,9 +15,10 @@ final class UserPreferences {
     /// from. Settings shows it in the field rather than leaving the field
     /// blank over a hidden fallback. A node of RFed-spec-next's version 3
     /// (James, 2026-11-24: "Yes, default to a new node beside today's"):
-    /// until that node runs beside today's on the NAS, the private test
-    /// network's node stands in.
-    static let defaultRfedNodeIdentityHash = "555b67301ca172f552768afb8c854654"
+    /// that node, running beside today's on the NAS since 2026-11-27. Until
+    /// then the private test network's node (555b6730...) stood in, and the
+    /// test rigs still give their node that identity.
+    static let defaultRfedNodeIdentityHash = "832d63a2f55608637f96c934497417fb"
 
     /// Today's default node, of the old version: the node a device that
     /// moves from today's app told once to forget it (RfedNotifyRegistrar).

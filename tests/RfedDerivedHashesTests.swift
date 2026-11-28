@@ -42,11 +42,12 @@ func check(_ condition: @autoclosure () -> Bool, _ name: String, _ detail: Strin
 // Known destinations, from the staging chain and the default node.
 let stagingNode = "5143274db13e03f88c7950ccee9b3148"
 let stagingPropagation = "baad3f33be0cbb363f35d3d1a4383531"
-// The default node's lxmf.propagation: since the move to RFed's version 3
-// (6f0ebd3) the default is the private test network's node 555b6730...
-// (UserPreferences.defaultRfedNodeIdentityHash); 0f75ac15... was today's
-// node's, 7e5ff856..., kept only to tell it to forget the device.
-let defaultPropagation = "2796bdc524d6e2fc7bb4ba3a600ef89c"
+// The default node's lxmf.propagation: since 2026-11-27 the default is the
+// version-3 node beside today's on the NAS, 832d63a2...
+// (UserPreferences.defaultRfedNodeIdentityHash). Before, the private test
+// network's node 555b6730... stood in (its was 2796bdc5...); 0f75ac15... was
+// today's node's, 7e5ff856..., kept only to tell it to forget the device.
+let defaultPropagation = "5eccac3c443d98390f76ae830d071e47"
 
 @main
 enum RfedDerivedHashesTests {
