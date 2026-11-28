@@ -2,9 +2,7 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<key>APNSRegistrationDestinationHash</key>
-	<string>replace-with-32-char-hex-hash</string>
-	<key>APNSRelayDestinationHash</key>
+	<key>PushBridgeAddress</key>
 	<string>replace-with-32-char-hex-hash</string>
 </dict>
 </plist>

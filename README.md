@@ -97,7 +97,9 @@ If you want APNs bridge registration enabled for local/private builds, create:
 cp PushBridgeConfig.plist.example Retichat/PushBridgeConfig.plist
 ```
 
-Then fill in the two destination hashes in the copied plist. That file is
+Then fill in `PushBridgeAddress` in the copied plist: the 32-char hex
+`rfed.push` destination hash of your deployed apns-bridge (RFed-spec-next
+RFed.md section 6.4). That file is
 gitignored and will be bundled only in your local build.
 
 ## Architecture
