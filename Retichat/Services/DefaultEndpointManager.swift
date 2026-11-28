@@ -22,6 +22,11 @@ struct DefaultEndpointManager {
 
     static let fallbackEndpointCount = 3
 
+    /// The servers the house gateway is connected to, which every Retichat
+    /// connects to first (James, 2026-11-28: "The gateway's list";
+    /// Reticulum-post GatewayServers). Same on Android.
+    static let gatewayServersURL = URL(string: "https://retichat.com/reticulum/v1/servers")!
+
     // Use the same hard cap the rest of the stack treats as a real success.
     // If a public backbone cannot accept TCP within 5 seconds, it should not
     // be chosen as one of the default startup interfaces.
@@ -64,7 +69,9 @@ struct DefaultEndpointManager {
     /// (FallbackBackbones.pick). One that fails while another answers is
     /// skipped for 24 hours, unless the rest can't make up three; one that
     /// answers is cleared. Fewer answering are padded from the same order so
-    /// startup still has fallback targets once the network comes back.
+    /// startup still has fallback targets once the network comes back. The
+    /// gateway's servers, fetched at the same time, come first when they
+    /// answer; with no list the pick is as before.
     static func selectFallbackEndpoints() async -> [(host: String, port: Int)] {
         let prefs = UserPreferences.shared
         let started = Date()
@@ -83,11 +90,44 @@ struct DefaultEndpointManager {
                 if Set(next.keys) != Set(failedAt.keys) {
                     print("[DefaultEndpoint] skipped for 24 h after a failed test: \(next.keys.sorted().joined(separator: ", "))")
                 }
-            })
+            },
+            listed: { await fetchGatewayServers() })
         let ms = Int(Date().timeIntervalSince(started) * 1000)
         print("[DefaultEndpoint] picked \(picked.map(FallbackBackbones.key).joined(separator: ", ")) in \(ms) ms"
               + (skipped.isEmpty ? "" : "; skipped (failed before): \(skipped.map(FallbackBackbones.key).joined(separator: ", "))"))
         return picked
+    }
+
+    private static let gatewayServersSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = probeTimeoutSecs
+        configuration.timeoutIntervalForResource = probeTimeoutSecs
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: configuration)
+    }()
+
+    /// The gateway's servers, from retichat.com: none when the answer is not
+    /// that list, and the log says why. The request carries nothing about the
+    /// phone.
+    private static func fetchGatewayServers() async -> [(host: String, port: Int)] {
+        var request = URLRequest(url: gatewayServersURL)
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await gatewayServersSession.data(for: request)
+        } catch {
+            print("[DefaultEndpoint] the gateway's servers: no answer from retichat.com (\(error.localizedDescription))")
+            return []
+        }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200 else {
+            print("[DefaultEndpoint] the gateway's servers: retichat.com answered HTTP \(status)")
+            return []
+        }
+        let servers = FallbackBackbones.parseServers(data)
+        print("[DefaultEndpoint] the gateway's servers: \(servers.isEmpty ? "none" : servers.map(FallbackBackbones.key).joined(separator: ", "))")
+        return servers
     }
 
     private static func probeConnectability(of endpoint: (host: String, port: Int), timeoutSecs: TimeInterval) async -> Bool {

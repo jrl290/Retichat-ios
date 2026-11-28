@@ -50,6 +50,12 @@ enum FallbackBackbones {
         return now - at >= 0 && now - at < skipSeconds
     }
 
+    /// What `pick` waits on: a test's answer, or the gateway's list.
+    private enum PickEvent: Sendable {
+        case tested(index: Int, ok: Bool)
+        case listed([Endpoint])
+    }
+
     /// Tests `order`'s backbones at once and returns the first `count` to
     /// answer, in the order they answered. Those `failedAt` marks within
     /// `skipSeconds` are tested only once the rest can't make up `count`.
@@ -57,59 +63,124 @@ enum FallbackBackbones {
     /// has backbones to reconnect to once the network is back. Tests still
     /// running carry on after the return; when all are done, `record` gets
     /// the updated skip list (`updatedSkipList`).
+    ///
+    /// `listed`, the gateway's servers (James, 2026-11-28: "The gateway's
+    /// list"), is asked at the same time and given `timeout`. Its servers are
+    /// tested when it answers, skipped or not, in what is left of `timeout`;
+    /// those that answer come first, and the pick waits for them as long as
+    /// they may. Their tests are not in the skip list, unless the seven's own
+    /// test was already running. Android: DefaultEndpointManager.pick.
     static func pick(order: [Endpoint],
                      failedAt: [String: Double],
                      now: Double,
                      timeout: TimeInterval,
                      count: Int = 3,
                      probe: @escaping (Endpoint) async -> Bool,
-                     record: @escaping ([String: Double]) -> Void) async -> [Endpoint] {
+                     record: @escaping ([String: Double]) -> Void,
+                     listed: (() async -> [Endpoint])? = nil) async -> [Endpoint] {
+        let started = Date()
+        let left = { max(0, timeout - Date().timeIntervalSince(started)) }
         let skipped = order.filter { isSkipped(failedAt, $0, now: now) }
         let fresh = order.filter { !isSkipped(failedAt, $0, now: now) }
-        let (outcomes, sink) = AsyncStream<(index: Int, ok: Bool)>.makeStream()
+        let (events, sink) = AsyncStream<PickEvent>.makeStream()
         var tested: [Endpoint] = []
-        var tests: [Task<Bool, Never>] = []
-        func test(_ endpoints: [Endpoint]) {
-            for endpoint in endpoints {
+        // The seven's tests at the full timeout, which the skip list is made of.
+        var counted: [(Endpoint, Task<Bool, Never>)] = []
+        var inFlight = Set<String>()
+        var results: [(Endpoint, Bool)] = []
+        func done(_ endpoint: Endpoint) -> Bool { results.contains { key($0.0) == key(endpoint) } }
+        func test(_ endpoints: [Endpoint], within: TimeInterval, counts: Bool) {
+            for endpoint in endpoints where !inFlight.contains(key(endpoint)) && !done(endpoint) {
                 let index = tested.count
                 tested.append(endpoint)
-                tests.append(Task {
-                    let ok = await answer(within: timeout) { await probe(endpoint) }
-                    sink.yield((index: index, ok: ok))
+                inFlight.insert(key(endpoint))
+                let task = Task {
+                    let ok = await answer(within: within) { await probe(endpoint) }
+                    sink.yield(.tested(index: index, ok: ok))
                     return ok
-                })
+                }
+                if counts { counted.append((endpoint, task)) }
             }
         }
 
-        test(fresh)
-        var pending = fresh.count
+        var listing = listed != nil
+        var gateway: [Endpoint] = []
+        if let listed {
+            Task {
+                sink.yield(.listed(await firstList(within: timeout, listed)))
+            }
+        }
+        test(fresh, within: timeout, counts: true)
         var skippedTested = false
-        var answered: [Endpoint] = []
-        var iterator = outcomes.makeAsyncIterator()
-        while answered.count < count {
-            if !skippedTested && answered.count + pending < count {
+        var iterator = events.makeAsyncIterator()
+        while true {
+            let answered = results.filter { $0.1 }.count
+            let settled = !listing && gateway.allSatisfy { done($0) }
+            if settled && answered >= count { break }
+            if !skippedTested && !listing && answered + inFlight.count < count {
                 skippedTested = true
-                test(skipped)
-                pending += skipped.count
+                test(skipped, within: timeout, counts: true)
             }
-            if pending == 0 { break }
-            guard let outcome = await iterator.next() else { break }
-            pending -= 1
-            if outcome.ok { answered.append(tested[outcome.index]) }
+            if inFlight.isEmpty && !listing { break }
+            guard let event = await iterator.next() else { break }
+            switch event {
+            case .listed(let servers):
+                listing = false
+                gateway = servers
+                test(servers, within: left(), counts: false)
+            case .tested(let index, let ok):
+                inFlight.remove(key(tested[index]))
+                results.append((tested[index], ok))
+            }
         }
 
-        let all = Array(zip(tested, tests))
+        let all = counted
         Task {
-            var results: [(Endpoint, Bool)] = []
-            for (endpoint, test) in all { results.append((endpoint, await test.value)) }
-            record(updatedSkipList(failedAt, results: results, now: now))
+            var outcomes: [(Endpoint, Bool)] = []
+            for (endpoint, test) in all { outcomes.append((endpoint, await test.value)) }
+            record(updatedSkipList(failedAt, results: outcomes, now: now))
         }
+        let answered = results.filter { $0.1 }.map { $0.0 }
+        let isGateway = { (endpoint: Endpoint) in gateway.contains { key($0) == key(endpoint) } }
         var picked: [Endpoint] = []
-        for endpoint in answered + fresh + skipped
+        for endpoint in answered.filter(isGateway) + answered.filter({ !isGateway($0) }) + fresh + skipped
         where picked.count < count && !picked.contains(where: { key($0) == key(endpoint) }) {
             picked.append(endpoint)
         }
         return picked
+    }
+
+    // MARK: - The gateway's list (James, 2026-11-28: "The gateway's list")
+    //
+    // retichat.com lists the public servers the house gateway is connected to
+    // (Reticulum-post GatewayServers): a phone on one of them reaches our node
+    // through the gateway in one step. Android: DefaultEndpointManager.
+
+    /// More than the gateway holds (it holds two), as retichat.com allows.
+    static let maxListed = 8
+
+    /// GET /v1/servers's answer, `{"servers": [{"host": …, "port": …}, …]}`:
+    /// at most `maxListed`, each a plain host (letters, digits, dots, hyphens,
+    /// an IPv6 address's colons) with a port, without repeats; anything else
+    /// gives none. Android: DefaultEndpointManager.parseServers.
+    static func parseServers(_ data: Data) -> [Endpoint] {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let list = object["servers"] as? [Any] else { return [] }
+        var servers: [Endpoint] = []
+        for item in list where servers.count < maxListed {
+            guard let server = item as? [String: Any],
+                  let host = (server["host"] as? String)?.lowercased(),
+                  let number = server["port"] as? NSNumber,
+                  CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  number.doubleValue == Double(number.intValue),
+                  (1...65535).contains(number.intValue),
+                  (1...253).contains(host.count),
+                  host.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || ".-:".contains($0)) }),
+                  !servers.contains(where: { $0.host == host && $0.port == number.intValue })
+            else { continue }
+            servers.append((host: host, port: number.intValue))
+        }
+        return servers
     }
 
     /// The skip list after a start's tests: expired entries dropped, and, if
@@ -137,6 +208,21 @@ enum FallbackBackbones {
         }
     }
 
+    /// `fetch`'s list, or none once `timeout` has passed. Not one generic
+    /// helper shared with `answer`: Swift 6.3.3's optimiser crashes on a
+    /// generic class like FirstAnswer in a Release build (signal 11 in
+    /// EarlyPerfInliner, on its deinit), so each has its own.
+    static func firstList(within timeout: TimeInterval, _ fetch: @escaping () async -> [Endpoint]) async -> [Endpoint] {
+        await withCheckedContinuation { continuation in
+            let first = FirstList(continuation)
+            Task { first.give(await fetch()) }
+            Task {
+                try? await Task.sleep(nanoseconds: UInt64(max(0, timeout) * 1_000_000_000))
+                first.give([])
+            }
+        }
+    }
+
     private final class FirstAnswer: @unchecked Sendable {
         private let lock = NSLock()
         private var continuation: CheckedContinuation<Bool, Never>?
@@ -151,6 +237,23 @@ enum FallbackBackbones {
             continuation = nil
             lock.unlock()
             waiting?.resume(returning: ok)
+        }
+    }
+
+    private final class FirstList: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<[Endpoint], Never>?
+
+        init(_ continuation: CheckedContinuation<[Endpoint], Never>) {
+            self.continuation = continuation
+        }
+
+        func give(_ servers: [Endpoint]) {
+            lock.lock()
+            let waiting = continuation
+            continuation = nil
+            lock.unlock()
+            waiting?.resume(returning: servers)
         }
     }
 }
