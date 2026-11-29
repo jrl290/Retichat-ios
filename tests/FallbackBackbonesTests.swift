@@ -227,6 +227,93 @@ func testStartupAndSettingsUseIt() {
     check(!card.contains("DefaultEndpointManager.endpoints"), "not the first three of the list")
 }
 
+// ---- The gateway's servers come first (James, 2026-11-28: "The gateway's list") ----
+// Android: DefaultBackbonesTest.kt.
+
+func pickListed(_ network: Network, failedAt: [String: Double] = [:],
+                listed: @escaping () async -> [Endpoint]) async -> Picked {
+    let (recorded, sink) = AsyncStream<[String: Double]>.makeStream()
+    let start = Date()
+    let picked = await FallbackBackbones.pick(order: seven, failedAt: failedAt, now: now, timeout: timeout,
+                                              probe: { await network.probe($0) },
+                                              record: { sink.yield($0); sink.finish() },
+                                              listed: listed)
+    return Picked(hosts: picked.map { $0.host }, ms: Date().timeIntervalSince(start) * 1000, recorded: recorded)
+}
+
+func testTheGatewaysServersThatAnswerComeFirst() async {
+    // The seven answer at once; the list comes 100 ms later, naming one
+    // server of its own and bb6, which has answered already.
+    let network = Network(down: [], ms: ["gw1.test": 50, "bb6.test": 50])
+    let run = await pickListed(network) {
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        return [("gw1.test", 4242), ("bb6.test", 4242)]
+    }
+    check(Set(run.hosts.prefix(2)) == ["gw1.test", "bb6.test"], "the gateway's two first", "\(run.hosts)")
+    check(run.hosts.count == 3 && run.hosts[2].hasPrefix("bb"), "then one of the seven", "\(run.hosts)")
+    check(run.ms < timeout * 1000 / 2, "picked without waiting long", "\(Int(run.ms)) ms")
+}
+
+func testAListedServerThatIsDownIsLeftOutWithinTheTimeout() async {
+    let run = await pickListed(Network(down: ["gw1.test"])) { [("gw1.test", 4242)] }
+    check(run.hosts.count == 3 && !run.hosts.contains("gw1.test"), "three of the seven", "\(run.hosts)")
+    check(run.ms < timeout * 1000 * 1.5, "waited for it at most the timeout", "\(Int(run.ms)) ms")
+}
+
+func testNoListIsThePickAsBefore() async {
+    let network = Network(down: [], ms: ["bb1.test": 400, "bb2.test": 300, "bb3.test": 20, "bb4.test": 120,
+                                         "bb5.test": 220, "bb6.test": 500, "bb7.test": 600])
+    let run = await pickListed(network) { [] }
+    check(run.hosts == ["bb3.test", "bb4.test", "bb5.test"], "an empty list: the first three, as before", "\(run.hosts)")
+}
+
+func testAListThatNeverComesIsWaitedForAtMostTheTimeout() async {
+    let run = await pickListed(Network(down: [])) {
+        try? await Task.sleep(nanoseconds: 60_000_000_000)
+        return [("gw1.test", 4242)]
+    }
+    check(run.hosts.count == 3 && !run.hosts.contains("gw1.test"), "three of the seven", "\(run.hosts)")
+    check(run.ms < timeout * 1000 * 1.5, "waited for the list at most the timeout", "\(Int(run.ms)) ms")
+}
+
+func testTheSkipListIsForTheSevenOnly() async {
+    // bb1 failed earlier and is skipped, but the gateway lists it, so it is
+    // tested and comes first. gw9, listed and down, is not marked; bb1,
+    // tested in the list's time and not the seven's, keeps its mark.
+    let skip = ["bb1.test:4242": now - 1_000]
+    let network = Network(down: ["gw9.test"])
+    let run = await pickListed(network, failedAt: skip) { [("bb1.test", 4242), ("gw9.test", 4242)] }
+    check(run.hosts.first == "bb1.test", "the skipped one the gateway lists comes first", "\(run.hosts)")
+    check(network.tested.contains("bb1.test"), "it was tested")
+    let after = await run.skipList()
+    check(after == skip, "the gateway's servers are not marked", "\(after)")
+}
+
+func testTheGatewaysListIsReadFromRetichatComsAnswer() {
+    func read(_ text: String) -> [String] { keys(FallbackBackbones.parseServers(Data(text.utf8))) }
+    check(read(#"{"servers":[{"host":"207.174.40.24","port":4242},{"host":"rns.reticulum.at","port":4242}]}"#)
+          == ["207.174.40.24:4242", "rns.reticulum.at:4242"], "retichat.com's answer")
+    check(read(#"{ "servers" : [ { "port" : 4965 , "host" : "2001:db8::1" } ] }"#) == ["2001:db8::1:4965"],
+          "spacing and key order")
+    check(read(#"{"servers":[]}"#) == [], "none")
+    let mixed = #"{"servers":[{"host":"bad host","port":1},{"host":"b.test","port":0},{"host":"c.test","port":65536},"#
+        + #"{"host":"A.test","port":1},{"host":"a.test","port":1},{"host":"d.test","port":"1"},{"host":"e.test","port":1.5},"#
+        + #"{"host":"f.test","port":true},{"host":"","port":1}]}"#
+    check(read(mixed) == ["a.test:1"], "a bad entry is left out, a repeat kept once, upper case lowered", "\(read(mixed))")
+    let nine = (1...9).map { #"{"host":"s\#($0).test","port":4242}"# }.joined(separator: ",")
+    check(read(#"{"servers":["# + nine + "]}").count == 8, "at most eight")
+    for junk in ["", "not json", #"{"error":"x"}"#, "<html></html>", #"{"servers":"x"}"#] {
+        check(read(junk) == [], "nothing from \(junk.debugDescription)")
+    }
+}
+
+func testTheStartAsksRetichatComForTheGatewaysServers() {
+    let manager = source("Retichat/Services/DefaultEndpointManager.swift")
+    check(manager.contains(#"URL(string: "https://retichat.com/reticulum/v1/servers")"#), "retichat.com's address (Android's too: DefaultEndpointParityTests)")
+    let select = body(of: "static func selectFallbackEndpoints()", in: manager)
+    check(select.contains("listed: { await fetchGatewayServers() }"), "the start asks for the list while it tests")
+}
+
 @main
 enum FallbackBackbonesTests {
     static func main() async {
@@ -245,6 +332,13 @@ enum FallbackBackbonesTests {
         await testOfflineMarksNothingAndStillGivesThree()
         testExpiredAndFutureEntriesAreDropped()
         testStartupAndSettingsUseIt()
+        await testTheGatewaysServersThatAnswerComeFirst()
+        await testAListedServerThatIsDownIsLeftOutWithinTheTimeout()
+        await testNoListIsThePickAsBefore()
+        await testAListThatNeverComesIsWaitedForAtMostTheTimeout()
+        await testTheSkipListIsForTheSevenOnly()
+        testTheGatewaysListIsReadFromRetichatComsAnswer()
+        testTheStartAsksRetichatComForTheGatewaysServers()
         if failures.isEmpty {
             print("all fallback backbone tests passed")
             exit(0)

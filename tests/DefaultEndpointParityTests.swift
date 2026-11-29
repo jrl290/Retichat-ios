@@ -168,9 +168,25 @@ func testAndroidSelectorTestsAllAtOnce() {
     }
 }
 
+func testBothAskTheSameAddressForTheGatewaysServers() {
+    // James, 2026-11-28: "The gateway's list". Both apps fetch it from
+    // retichat.com while they test the seven.
+    do {
+        let iosSource = try sourceFile(["Retichat", "Services", "DefaultEndpointManager.swift"])
+        let androidSource = try sourceFile(["..", "Retichat-android", "app", "src", "main", "kotlin", "com", "newendian", "retichat", "service", "DefaultEndpointManager.kt"])
+        let address = "https://retichat.com/reticulum/v1/servers"
+        check(iosSource.contains("URL(string: \"\(address)\")"), "iOS asks \(address)")
+        check(androidSource.contains("GATEWAY_SERVERS_URL = \"\(address)\""), "Android asks the same address")
+        check(androidSource.contains("const val MAX_LISTED = 8"), "Android takes at most eight, as iOS")
+    } catch {
+        check(false, "reads both selectors' sources", String(describing: error))
+    }
+}
+
 testIosDefaultEndpointsMatchAndroid()
 testIosSelectorTestsAllAtOnce()
 testAndroidSelectorTestsAllAtOnce()
+testBothAskTheSameAddressForTheGatewaysServers()
 
 if failures.isEmpty {
     print("all default endpoint parity tests passed")
