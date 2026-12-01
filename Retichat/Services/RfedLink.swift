@@ -36,6 +36,12 @@
 //  own. Each hello's outcome, each answer and push from home, and each link
 //  that goes down are told to RfedBackup, which finds home down by them.
 //
+//  A request that home's link leaves unanswered within its 5 s closes that
+//  link and links home again, once, on that event (RfedHomeRelink.swift,
+//  James 2026-11-30: home stopped answering on the links it already held,
+//  while a new link was answered at once). That close is no link going down:
+//  RfedBackup is not told of it.
+//
 
 import Foundation
 
@@ -81,6 +87,10 @@ final class RfedLink {
 
     /// The nodes found in this process to announce an old version (§11.1).
     private var oldNodes = Set<String>()
+
+    /// Each node's link generation and relink mark (RfedHomeRelink): hex →
+    /// state. Only home's link is ever linked again.
+    private var relinks: [String: RfedHomeRelink] = [:]
 
     /// Who takes each push (path → handler). Called on a link worker thread,
     /// which waits for the answer: true only when this device now holds the
@@ -253,15 +263,70 @@ final class RfedLink {
     /// A request on `nodeHex`'s rfed.link, the backup's in place of home's
     /// while the backup is activated (`serving`). Returns the answer's bytes,
     /// or nil when the link or the request failed inside the 5 s budget.
+    /// One that home's link leaves unanswered links home again, once, and is
+    /// not sent again (`relinkIfUnanswered`).
     func request(nodeHex: String, path: String, payload: Data) async -> Data? {
         let node = Self.serving(nodeHex)
         guard let dest = ensure(nodeHex: node) else { return nil }
-        let answer = await ConnectionStateManager.shared.appLinkSend(
+        // The link it goes on: an outcome from a link replaced since counts for nothing.
+        let sentOn = linkGeneration(node)
+        let outcome = await ConnectionStateManager.shared.appLinkRequest(
             destHash: dest, app: "rfed", aspects: ["link"], path: path, payload: payload)
+        let answer = outcome.answer
         // An answer from home: when the device last heard from it (§7.3, `since`).
         if answer != nil { RfedBackup.shared.heard(from: node) }
+        relinkIfUnanswered(node: node, dest: dest, path: path, outcome: outcome, sentOn: sentOn)
         closeIfIdle(nodeHex: node, dest: dest)
         return answer
+    }
+
+    /// The generation of `node`'s link that a request goes on now
+    /// (RfedHomeRelink), kept from here on so a stop of the stack ends it.
+    private func linkGeneration(_ node: String) -> UInt64 {
+        if relinks[node] == nil { relinks[node] = RfedHomeRelink() }
+        return relinks[node]?.generation ?? 0
+    }
+
+    /// After a request on `node`'s link (James, 2026-11-30, "Yes, fix them";
+    /// RfedHomeRelink): one that home's link, while home is the node in use,
+    /// left unanswered within its own deadline (5 s, a fast route) closes
+    /// that link and links home again: once, on this event, with no timer.
+    /// The request is not sent again; the next event or the user's next
+    /// action uses the new link, which says its hello as every new link does.
+    /// That link is marked: a request on it with no answer is handled as
+    /// before, until one other than its hello is answered. Not while
+    /// RfedBackup judges home's link: the hello said there decides.
+    private func relinkIfUnanswered(node: String, dest: Data, path: String,
+                                    outcome: AppLinkRequestOutcome, sentOn: UInt64) {
+        let prefs = UserPreferences.shared
+        let home = Self.normal(prefs.effectiveRfedNodeIdentityHash)
+        // Home's link while home is the node in use: not the backup's while it serves.
+        let homeInUse = node == home && Self.normal(prefs.rfedNodeInUse) == home
+        let seen = RfedHomeRelink.Outcome(outcome)
+        let decision = relinks[node, default: RfedHomeRelink()].decide(
+            seen, sentOn: sentOn, homeInUse: homeInUse, judging: RfedBackup.shared.judgingHome)
+        let said = "[RfedLink] \(node.prefix(8)): \(path)"
+        switch decision {
+        case .relink:
+            print("\(said) got no answer within its 5 s on home's link: that link is closed and home linked again, once; the request is not sent again")
+            let csm = ConnectionStateManager.shared
+            // app-links reports the close of a link it holds at once, as NONE:
+            // that event is this close's, no link that went down (onStatus).
+            relinks[node, default: RfedHomeRelink()].closing(reported: csm.appLinkStatus(destHash: dest) != 0)
+            csm.closeAppLink(destHash: dest)
+            // A fresh link: it identifies and says its hello as every new link does (§3.1).
+            ensure(nodeHex: node)
+        case .markEnded:
+            print("\(said) answered on the link opened after a request got no answer: a later one with no answer may link home again")
+        case .nothing(.marked):
+            print("\(said) got no answer on the link opened after one before it got none: not linked again, handled as before")
+        case .nothing(.judging):
+            print("\(said) got no answer while home's link is judged (a start or a wake): its hello decides; not linked again")
+        case .nothing(.oldLink) where seen == .unanswered:
+            print("\(said) got no answer on a link already replaced (linked again, or gone down since): nothing more")
+        case .nothing:
+            break
+        }
     }
 
     /// The cost of a post at `nodeHex` (§4.2), at the node in use in place of
@@ -328,6 +393,8 @@ final class RfedLink {
         statusListeners.removeAll()
         hellos.removeAll()
         connectionJudged = false
+        // An outcome still to come is from a link of the stopped stack.
+        for node in Array(relinks.keys) { relinks[node]?.stackStopped() }
     }
 
     private func onStatus(node: String, status: UInt8) {
@@ -335,8 +402,14 @@ final class RfedLink {
         // Down (DISCONNECTED, or none): home's link at a start or a wake that
         // never came up is home down; a hello said there gets no answer
         // (RfedBackup, §7.3). An old-version node gives way instead (below).
-        if status == 4 || status == 0, !Self.announcesOldVersion(nodeHex: node) {
-            RfedBackup.shared.linkDown(node: node)
+        // The close that links home again is no link that went down
+        // (RfedHomeRelink): RfedBackup is not told of it.
+        if status == 4 || status == 0 {
+            if relinks[node, default: RfedHomeRelink()].linkDown(closed: status == 0) {
+                print("[RfedLink] \(node.prefix(8)): home's old link, closed to link home again, is down: not counted as a link that went down")
+            } else if !Self.announcesOldVersion(nodeHex: node) {
+                RfedBackup.shared.linkDown(node: node)
+            }
         }
         guard status == 3 else { return }
         judgeConnection(node: node)

@@ -365,7 +365,20 @@ final class ConnectionStateManager {
                      aspects: [String],
                      path: String,
                      payload: Data) async -> Data? {
-        guard let client = lxmfClient else { return nil }
+        await appLinkRequest(destHash: destHash, app: app, aspects: aspects,
+                             path: path, payload: payload).answer
+    }
+
+    /// `appLinkSend`, with how the request ended (`AppLinkRequestOutcome`):
+    /// RfedLink tells a request home's link left unanswered within its 5 s
+    /// from one that never went (RfedHomeRelink). The link handling and the
+    /// 5 s budget are `appLinkSend`'s, unchanged (DESIGN_PRINCIPLES.md §1).
+    func appLinkRequest(destHash: Data,
+                        app: String,
+                        aspects: [String],
+                        path: String,
+                        payload: Data) async -> AppLinkRequestOutcome {
+        guard let client = lxmfClient else { return .notSent }
 
         let normalizedAspects = normalizedAspectSegments(app: app, aspects: aspects)
         let usePersistentLink = prefersPersistentAppLink(app: app, aspects: normalizedAspects)
@@ -391,12 +404,13 @@ final class ConnectionStateManager {
 
         // Up to 5 s for ACTIVE, woken by the link's own status events.
         // NEVER REMOVE EVER — see DESIGN_PRINCIPLES.md §1
-        guard await awaitAppLinkActive(client: client, destHash: destHash, within: 5.0) else { return nil }
+        guard await awaitAppLinkActive(client: client, destHash: destHash, within: 5.0) else { return .notSent }
 
         if !usePersistentLink {
             let identityHandle = client.identityHandle
-            guard identityHandle != 0 else { return nil }
-            return await oneShotRfedRequest(
+            guard identityHandle != 0 else { return .notSent }
+            // A one-shot link tells only its answer: none is its failure.
+            let answer = await oneShotRfedRequest(
                 destHash: destHash,
                 app: app,
                 aspects: aspectSpec(app: app, aspects: normalizedAspects),
@@ -404,6 +418,7 @@ final class ConnectionStateManager {
                 path: path,
                 payload: payload
             )
+            return answer.map { .answered($0) } ?? .failed
         }
 
         // Async FFI variant: suspends the awaiting Task without parking
@@ -428,22 +443,28 @@ final class ConnectionStateManager {
     /// Requests take turns, one at a time per node, so a burst can't flood
     /// the route.  One still waiting its turn when the link goes down fails
     /// with it; the next request opens a fresh link.
+    ///
+    /// With no deadline a request here is never `.unanswered`, so home's
+    /// link over a slow route is never closed to link home again
+    /// (RfedHomeRelink): a request's own failure already tears the link
+    /// down (app-links `request_failed`), and the next request opens a
+    /// fresh one, as before.
     private func slowRouteSend(client: LxmfClient,
                                destHash: Data,
                                app: String,
                                aspects: [String],
                                path: String,
-                               payload: Data) async -> Data? {
+                               payload: Data) async -> AppLinkRequestOutcome {
         let key = destHash.hexString
         let downsBefore = AppLinkDowns.shared.count(key)
         await takeSlowRouteTurn(key)
         defer { passSlowRouteTurn(key) }
         guard AppLinkDowns.shared.count(key) == downsBefore else {
             print("[ConnState] slow route to \(key.prefix(8)): link went down while \(path) waited its turn")
-            return nil
+            return .notSent
         }
         client.appLinkOpenPersistent(destHash, app: app, aspects: aspects)
-        guard await awaitAppLinkSettled(client: client, destHash: destHash) else { return nil }
+        guard await awaitAppLinkSettled(client: client, destHash: destHash) else { return .notSent }
         return await client.appLinkRequestAsync(
             destHash: destHash, path: path,
             payload: payload, timeoutSecs: 0

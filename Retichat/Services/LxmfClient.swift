@@ -66,12 +66,59 @@ struct LxmfClientConfig: Sendable {
 
 // MARK: - LxmfClient
 
+// BEGIN AppLinkRequestOutcome
+
+/// How a request on an app link ended, as `lxmf_app_link_request_async`
+/// reports it. Until 2026-11-30 every outcome but an answer came up as nil,
+/// so nothing above could tell a request the peer never answered from a link
+/// that never came up (RfedHomeRelink). Foundation only:
+/// tests/RfedHomeRelinkTests.swift lifts this block out and runs it.
+nonisolated enum AppLinkRequestOutcome: Equatable, Sendable {
+    /// The peer answered (status 0): the answer's bytes, nil when empty.
+    case answered(Data?)
+    /// No answer within the caller's own deadline (status 1). app-links
+    /// leaves the link as it is: a slow answer is not a dead link.
+    case unanswered
+    /// The request's own failure (status 2): no answer within Reticulum's
+    /// timeout for it, or the link closed under it. app-links tears the link
+    /// down (`AppLinks::request_failed`), and the next request opens a fresh one.
+    case failed
+    /// Not sent: no client, no link ACTIVE in time, or the FFI refused it
+    /// (link not active, bad arguments).
+    case notSent
+
+    /// The answer's bytes, as the request functions returned them before:
+    /// nil for every outcome but an answer with bytes.
+    var answer: Data? {
+        if case .answered(let data) = self { return data }
+        return nil
+    }
+
+    /// The outcome the FFI's callback reports: its status, and for status 0
+    /// the answer's bytes (valid only during the callback, so copied here).
+    init(status: Int32, bytes: UnsafePointer<UInt8>?, count: UInt32) {
+        switch status {
+        case 0:
+            if let bytes, count > 0 {
+                self = .answered(Data(bytes: bytes, count: Int(count)))
+            } else {
+                self = .answered(nil)
+            }
+        case 1: self = .unanswered
+        case 2: self = .failed
+        default: self = .notSent
+        }
+    }
+}
+
+// END AppLinkRequestOutcome
+
 /// Heap box for a `CheckedContinuation` so we can pass an opaque pointer
 /// across the Rust FFI boundary and resume from a callback thread.
 /// Used by `appLinkRequestAsync` (and any future async-callback FFI).
 fileprivate final class ContinuationBox {
-    let cont: CheckedContinuation<Data?, Never>
-    init(cont: CheckedContinuation<Data?, Never>) { self.cont = cont }
+    let cont: CheckedContinuation<AppLinkRequestOutcome, Never>
+    init(cont: CheckedContinuation<AppLinkRequestOutcome, Never>) { self.cont = cont }
 }
 
 /// Heap box for a Bool continuation used by fire-and-forget APP_LINK DATA
@@ -105,16 +152,13 @@ nonisolated fileprivate let _appLinkInboundRequestTrampoline: lxmf_app_link_inbo
 /// Top-level C-compatible trampoline for `lxmf_app_link_request_async`.
 /// Cannot be a `@_cdecl` func — Swift forbids forming a C function pointer
 /// from such a func in property contexts. Closure form works.
+/// Each status is kept apart (`AppLinkRequestOutcome`): no answer within the
+/// caller's deadline (1) is not the request's own failure (2).
 fileprivate let _appLinkRequestTrampoline: lxmf_app_link_request_callback_t = {
     (ctx, bytesPtr, bytesLen, status) -> Void in
     guard let ctx = ctx else { return }
     let unbox = Unmanaged<ContinuationBox>.fromOpaque(ctx).takeRetainedValue()
-    if status == 0, let p = bytesPtr, bytesLen > 0 {
-        let data = Data(bytes: p, count: Int(bytesLen))
-        unbox.cont.resume(returning: data)
-    } else {
-        unbox.cont.resume(returning: nil)
-    }
+    unbox.cont.resume(returning: AppLinkRequestOutcome(status: status, bytes: bytesPtr, count: bytesLen))
 }
 
 /// Top-level trampoline for `lxmf_app_link_send_async`.
@@ -630,12 +674,14 @@ final class LxmfClient: @unchecked Sendable {
     /// before calling.
     /// A `timeoutSecs` of 0 sets no deadline: the request ends with its
     /// answer, its own failure or the link closing (a slow route).
-    /// Returns response bytes, or `nil` on timeout / failure / error.
+    /// Returns how the request ended (`AppLinkRequestOutcome`): the answer's
+    /// bytes, no answer within `timeoutSecs` (never with 0), its own
+    /// failure, or not sent; `.answer` is the bytes, or nil for all the rest.
     nonisolated func appLinkRequestAsync(destHash: Data, path: String,
                                          payload: Data,
-                                         timeoutSecs: Double) async -> Data?
+                                         timeoutSecs: Double) async -> AppLinkRequestOutcome
     {
-        await withCheckedContinuation { (cont: CheckedContinuation<Data?, Never>) in
+        await withCheckedContinuation { (cont: CheckedContinuation<AppLinkRequestOutcome, Never>) in
             // The continuation must outlive this scope — the Rust side
             // delivers the callback from a background thread (response,
             // failed, or timeout) and we need to be able to resume from
@@ -666,7 +712,7 @@ final class LxmfClient: @unchecked Sendable {
                 // so we must resume here and free the box ourselves.
                 let unbox = Unmanaged<ContinuationBox>.fromOpaque(ctxPtr)
                     .takeRetainedValue()
-                unbox.cont.resume(returning: nil)
+                unbox.cont.resume(returning: .notSent)
             }
         }
     }

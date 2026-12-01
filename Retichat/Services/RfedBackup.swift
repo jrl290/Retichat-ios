@@ -836,6 +836,10 @@ final class RfedBackup: RfedBackupOps {
     /// The app links home at a start or a wake: that link is judged.
     func linkingHome() { core.linkingHome() }
 
+    /// Whether home's link is being judged: the hello said there at a start
+    /// or a wake decides whether home is down (RfedLink's relink waits on it).
+    var judgingHome: Bool { core.judgingHome }
+
     /// While the backup serves the app links home again each time it hears
     /// home's announce (§7.3).
     func linkHomeAgain() {
