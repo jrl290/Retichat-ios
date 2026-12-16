@@ -352,7 +352,8 @@ enum RfedProtocol {
         }
     }
 
-    /// Host the alias's wake address, proving every packet that reaches it.
+    /// Host the alias's wake address, announced every 65 minutes, proving every packet that
+    /// reaches it.
     @discardableResult
     nonisolated static func hostWake(alias: UInt64, home: [Data], _ onWake: @escaping @Sendable (String) -> Void) -> Bool {
         let context = keep("wake:\(alias)", onWake)
@@ -361,13 +362,6 @@ enum RfedProtocol {
             retichat_rfed_host_wake(alias, h.baseAddress?.assumingMemoryBound(to: UInt8.self), UInt32(homeBytes.count),
                                     jsonTrampoline, context) == 0
         }
-    }
-
-    /// Announce the hosted wake address on `interfaces` (nil: every one up).
-    @discardableResult
-    nonisolated static func announceWake(alias: UInt64, interfaces: [String]?) -> Int {
-        guard let interfaces else { return Int(retichat_rfed_announce_wake(alias, nil)) }
-        return Int(interfaces.joined(separator: "\n").withCString { retichat_rfed_announce_wake(alias, $0) })
     }
 
     /// A one-shot callback, released once it is called.

@@ -317,11 +317,10 @@ char *retichat_rfed_wake_address(uint64_t alias);
 /// `home`: the home and backup nodes' link addresses, 16 bytes each.
 char *retichat_rfed_open_wake(uint64_t alias, const uint8_t *encrypted, uint32_t len,
                               const uint8_t *home, uint32_t home_len);
-/// Host the alias's wake address, proving every packet that reaches it.
+/// Host the alias's wake address, announced every 65 minutes, proving every packet that
+/// reaches it.
 int32_t retichat_rfed_host_wake(uint64_t alias, const uint8_t *home, uint32_t home_len,
                                 retichat_rfed_json_cb callback, void *context);
-/// Announce the hosted wake address on the named interfaces (a name a line; NULL: all up).
-int32_t retichat_rfed_announce_wake(uint64_t alias, const char *interfaces);
 /// /register (`token`) or /unregister (`token` NULL) at the bridge's rfed.push, on a link
 /// identified with the alias. 0 when it went, -1 when not (its key not known).
 int32_t retichat_rfed_bridge_token(const uint8_t *bridge, uint32_t len, uint64_t alias,

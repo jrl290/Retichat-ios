@@ -206,9 +206,9 @@ final class RfedNotifyRegistrar {
     /// Host the wake address with a mesh radio set up, or on a low data rate
     /// connection (RfedLink.judgeConnection): proving every packet
     /// that reaches it, each wake opened with the alias and posted as
-    /// `MeshWake.received`. Announced through the radios when it has not been
-    /// in the last day. Its relay with no bridge then goes to the node by the
-    /// hello's differences, or at once when the hello is in.
+    /// `MeshWake.received`. app-links announces it every 65 minutes. Its relay
+    /// with no bridge then goes to the node by the hello's differences, or at
+    /// once when the hello is in.
     @MainActor
     func hostWake() {
         guard hostedWake == nil, aliasHandle != 0 else { return }
@@ -224,12 +224,6 @@ final class RfedNotifyRegistrar {
             return
         }
         hostedWake = wakeAddress
-        let last = prefs.meshWakeAnnouncedAt
-        if Date().timeIntervalSince1970 - last >= 24 * 3600 {
-            let went = RfedProtocol.announceWake(alias: aliasHandle, interfaces: nil)
-            if went > 0 { prefs.meshWakeAnnouncedAt = Date().timeIntervalSince1970 }
-            print("[MeshWake] wake address announced on \(went) interface(s)")
-        }
         print("[MeshWake] wake address \(hostedWake?.hexString.prefix(8) ?? "?") hosted")
         let node = RfedLink.serving(prefs.effectiveRfedNodeIdentityHash)
         if let hello = RfedLink.shared.hellos[node], let wake = hostedWake?.hexString {

@@ -428,8 +428,8 @@ pub extern "C" fn retichat_rfed_open_wake(
     string_out(rfed_app::open_wake(&alias, &bytes(encrypted, len), &addresses(home, home_len)))
 }
 
-/// Host the alias's wake address, proving every packet that reaches it (§6.5);
-/// `callback` gets each wake as JSON. 0, or -1.
+/// Host the alias's wake address, announced every 65 minutes, proving every
+/// packet that reaches it (§6.5); `callback` gets each wake as JSON. 0, or -1.
 #[no_mangle]
 pub extern "C" fn retichat_rfed_host_wake(
     alias: u64,
@@ -441,23 +441,6 @@ pub extern "C" fn retichat_rfed_host_wake(
     let Some(alias) = identity(alias) else { return fail("invalid alias handle", -1) };
     match rfed_app::host_wake(&alias, addresses(home, home_len), json_callback(callback, context)) {
         Ok(_) => 0,
-        Err(e) => fail(e, -1),
-    }
-}
-
-/// Announce the hosted wake address on the interfaces named, one name a line
-/// (NULL: every interface that is up). How many it went on, or -1.
-#[no_mangle]
-pub extern "C" fn retichat_rfed_announce_wake(alias: u64, interfaces: *const c_char) -> i32 {
-    let Some(address) = identity(alias).and_then(|alias| rfed_app::wake_address(&alias)) else {
-        return fail("invalid alias handle", -1);
-    };
-    let names: Vec<String> = match text(interfaces) {
-        Some(lines) => lines.lines().map(str::to_owned).collect(),
-        None => reticulum_rust::transport::Transport::online_interface_names(),
-    };
-    match AppLinks::announce_held(&address, None, &names) {
-        Ok(count) => count as i32,
         Err(e) => fail(e, -1),
     }
 }

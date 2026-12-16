@@ -137,19 +137,17 @@ func testFFI() {
     let hold = member(appLinks, "pub fn host_wake_address(")
     check(ordered(hold, ["AppLinks::hold_address(", "identity: alias.clone()", "app_name: APP_NAME.to_owned()",
                          "aspects: vec![WAKE_ASPECT.to_owned()]", "accepts_links: false",
-                         "on_wake(Wake::read(plaintext));", "true"])
+                         "on_wake(Wake::read(plaintext));", "true",
+                         "AppLinks::publish_held(&held, WAKE_ANNOUNCE_INTERVAL)"])
+              && appLinks.contains("pub const WAKE_ANNOUNCE_INTERVAL: Duration = Duration::from_secs(65 * 60);")
               && appLinks.contains("pub const APP_NAME: &str = \"rfed\";")
               && appLinks.contains("pub const WAKE_ASPECT: &str = \"notify\";"),
-          "app-links: the wake address is rfed.notify under the alias; every packet that reaches it is proved and read as a wake")
+          "app-links: the wake address is rfed.notify under the alias, announced every 65 minutes; every packet that reaches it is proved and read as a wake")
     check(member(ffi, "pub extern \"C\" fn retichat_rfed_host_wake(")
               .contains("rfed_app::host_wake(&alias, addresses(home, home_len), json_callback(callback, context))"),
           "FFI: hosted through app-links, each wake to the callback as the JSON open_wake gives")
-    check(member(ffi, "pub extern \"C\" fn retichat_rfed_announce_wake(").contains("AppLinks::announce_held(&address, None, &names)"),
-          "FFI: announced with no app_data (DESIGN_PRINCIPLES §9)")
-    check(header.contains("int32_t retichat_rfed_host_wake(") && header.contains("int32_t retichat_rfed_announce_wake("),
-          "header: both declared")
-    check(rfedProtocol.contains("retichat_rfed_host_wake(") && rfedProtocol.contains("retichat_rfed_announce_wake("),
-          "RfedProtocol: hostWake and announceWake call them")
+    check(header.contains("int32_t retichat_rfed_host_wake("), "header: declared")
+    check(rfedProtocol.contains("retichat_rfed_host_wake("), "RfedProtocol: hostWake calls it")
 }
 
 func testRegistrar() {
@@ -161,8 +159,6 @@ func testRegistrar() {
                          "NotificationCenter.default.post(name: MeshWake.received, object: nil, userInfo: [MeshWake.payloadKey: json])",
                          "hostedWake = wakeAddress"]),
           "registrar: hosted once a run under the alias, each wake opened and posted as MeshWake.received")
-    check(ordered(host, ["prefs.meshWakeAnnouncedAt", ">= 24 * 3600", "RfedProtocol.announceWake(alias: aliasHandle, interfaces: nil)"]),
-          "registrar: announced when it has not been in the last day, and at no other time (§6.5)")
     check(member(registrar, "func relays(").contains("if hostedWake != nil { rows.append([wake, NSNull()]) }"),
           "registrar: while hosted, a relay with no bridge is one of this device's rows for the hello's differences")
     check(host.contains("if !listed { Task { await registerRelay(node: node, bridge: nil) } }"),

@@ -200,13 +200,6 @@ final class UserPreferences {
         set { defaults.set(newValue, forKey: Keys.meshWakeRelayHex) }
     }
 
-    /// When the wake address was last announced through the radios (§6.5:
-    /// once a day at most), seconds since 1970.
-    var meshWakeAnnouncedAt: Double {
-        get { defaults.double(forKey: "rfed_wake_announced_at") }
-        set { defaults.set(newValue, forKey: "rfed_wake_announced_at") }
-    }
-
     /// The push token's old-form removal was proved by the bridge (RFed §11.4):
     /// the new form may go. Until then the removal goes at each start.
     var rfedOldTokenRemoved: Bool {
