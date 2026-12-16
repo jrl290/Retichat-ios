@@ -548,13 +548,18 @@ final class ChatRepository: ObservableObject, MessageCallback, AnnounceCallback,
 
         // Hand the delivery destination off to Transport's auto-announce
         // daemon: it will announce immediately, on every interface up-edge,
-        // and every 30 minutes thereafter, each held per interface to one
-        // announce per 30 minutes.  Replaces the previous Timer +
-        // onConnect re-announce + foreground re-announce pattern.
+        // and every 65 minutes thereafter, each held per interface to one
+        // announce per 65 minutes. A TCP connection that was gone for ten
+        // minutes is announced on at once when it returns.  Replaces the
+        // previous Timer + onConnect re-announce + foreground re-announce
+        // pattern.
+        // Over an hour, since Reticulum counts an announce sooner than that
+        // against the address, and after five of those RNS 1.6 makes no path
+        // from the next ones.
         let publishClient = lxmfClient
         ffiQueue.async {
             guard let publishClient else { return }
-            _ = publishClient.publish(refreshSecs: 30 * 60)
+            _ = publishClient.publish(refreshSecs: 65 * 60)
         }
 
         // This device as its own RFed Notify relay (MeshWake.swift), queued

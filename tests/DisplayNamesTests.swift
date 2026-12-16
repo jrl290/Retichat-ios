@@ -884,7 +884,7 @@ func testTheSettings() {
     let repo = source("Retichat/Services/ChatRepository.swift")
     let finish = body(repo, "private func finishStartService(")
     check(before(finish, "self.lxmfClient = client", "applyDisplayNames(announceChanged: false)")
-            && before(finish, "applyDisplayNames(announceChanged: false)", "_ = publishClient.publish(refreshSecs: 30 * 60)"),
+            && before(finish, "applyDisplayNames(announceChanged: false)", "_ = publishClient.publish(refreshSecs: 65 * 60)"),
           "the names are set on the stack's queue before the first announce")
     let apply = body(repo, "func applyDisplayNames(")
     check(before(apply, "ffiQueue.async {", "client.setAnnounceDisplayName(announce)"),
