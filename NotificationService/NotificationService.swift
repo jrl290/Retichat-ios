@@ -607,7 +607,8 @@ class NotificationService: UNNotificationServiceExtension {
             // hold, and never writes the App Group ratchet file. A message to
             // a ratchet the app rotated while this runs is decrypted after a
             // reload of the file (Reticulum-rust PARITY-AUDIT-1.5.2.md A29).
-            ratchetsFrozen: true
+            ratchetsFrozen: true,
+            makesAnnounceStamps: false
         )
 
         do {

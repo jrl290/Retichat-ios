@@ -106,6 +106,13 @@ void  lxmf_free_bytes(uint8_t *ptr, uint32_t len);
 
 #pragma mark - LXMF Client Lifecycle
 
+/// Put a network stamp on the announces, path requests and link requests of
+/// this process: nodes of Reticulum 1.6 drop or refuse those without one.
+/// `make_announce_stamps` 0: an address whose announce stamp is not in storage
+/// is announced without one (the NSE has no time to make it). Call it before
+/// lxmf_client_start_with_ratchets.
+void retichat_use_network_stamps(int32_t make_announce_stamps);
+
 /// `display_name` is the initial Message Display Name (DISPLAY_NAMES.md §4.1):
 /// sent inside messages (key 0 of the Retichat field 0xD1) by the name-ledger
 /// rule, never announced.
@@ -293,9 +300,13 @@ uint8_t *retichat_rfed_distro_register(uint64_t distro, const uint8_t *device_pu
                                        uint32_t *out_len);
 /// The app_data of the Distro's announce: [announce name | nil, nil, [0xD0]].
 uint8_t *retichat_rfed_distro_app_data(const uint8_t *announce_name, uint32_t len, uint32_t *out_len);
-/// The data of /distro/announce: a new announce of the Distro Address.
+/// The data of /distro/announce: a new announce of the Distro Address. Off the
+/// main thread: the first one waits for the address's network stamp.
 uint8_t *retichat_rfed_distro_announce(uint64_t distro, const uint8_t *app_data, uint32_t app_data_len,
                                        const uint8_t *ratchet, uint32_t ratchet_len, uint32_t *out_len);
+/// 1 when retichat_rfed_distro_announce would wait for that stamp now; it is
+/// being made from then on. Else 0, or -1 (rns_last_error).
+int32_t  retichat_rfed_distro_announce_waits(uint64_t distro);
 /// The data of /distro/sync: the LXMF message for the Distro, marked and stamped at `cost`.
 uint8_t *retichat_rfed_distro_sync(const uint8_t *message, uint32_t len, uint32_t cost, uint32_t *out_len);
 /// A new identity's 64-byte private key into `out_private`, for the alias. 64, or -1.
@@ -1237,7 +1248,8 @@ int32_t retichat_distro_direct_set_app_data(const uint8_t *offline, uint32_t off
                                             int32_t back, const char *lookup);
 
 /// Announce the held offline address on each interface in `interfaces`
-/// (newline-separated) that is up. How many went, or -1 (rns_last_error).
+/// (newline-separated) that is up, once it has its network stamp. How many
+/// those are, or -1 (rns_last_error).
 int32_t retichat_distro_direct_announce(const uint8_t *offline, uint32_t offline_len, const char *interfaces);
 
 /// The §17.13 Distro Sync proof of `sealed`, a message to the distro received

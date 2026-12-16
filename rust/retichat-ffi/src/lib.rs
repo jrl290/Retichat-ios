@@ -33,6 +33,7 @@ use std::sync::{Arc, Mutex};
 use reticulum_rust::destination::{Destination, DestinationType};
 use reticulum_rust::ffi as rns;
 use reticulum_rust::identity::Identity;
+use reticulum_rust::network_stamps::{set_stamping, Stamping};
 use reticulum_rust::transport::Transport;
 
 // ---------------------------------------------------------------------------
@@ -332,6 +333,16 @@ pub extern "C" fn retichat_transport_path_interface_online(dest_hash: *const u8,
 pub extern "C" fn retichat_transport_drop_path(dest_hash: *const u8, len: u32) -> i32 {
     let h = slice_from_raw(dest_hash, len);
     if Transport::expire_path(&h) { 1 } else { 0 }
+}
+
+/// Put a network stamp on the announces, path requests and link requests of
+/// this process: nodes of Reticulum 1.6 drop or refuse those without one. With
+/// `make_announce_stamps` 0 an address whose announce stamp is not in storage
+/// is announced without one: making it takes seconds, which the notification
+/// extension does not have. Call it before the stack starts.
+#[no_mangle]
+pub extern "C" fn retichat_use_network_stamps(make_announce_stamps: i32) {
+    set_stamping(if make_announce_stamps != 0 { Stamping::All } else { Stamping::KeptAnnounces });
 }
 
 /// Write a consistent copy of the known destinations database (Reticulum-rust

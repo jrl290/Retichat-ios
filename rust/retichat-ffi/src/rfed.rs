@@ -335,7 +335,8 @@ pub extern "C" fn retichat_rfed_distro_register(distro: u64, device_public_key: 
 }
 
 /// The data of `/distro/announce`: a new announce of the Distro Address with
-/// `app_data`, and the ratchet public key when given (32 bytes).
+/// `app_data`, and the ratchet public key when given (32 bytes). Off the main
+/// thread: the first one waits for the address's network stamp.
 #[no_mangle]
 pub extern "C" fn retichat_rfed_distro_announce(
     distro: u64,
@@ -351,6 +352,17 @@ pub extern "C" fn retichat_rfed_distro_announce(
     match rfed_app::distro_announce(&distro, app_data.as_deref(), ratchet.as_deref()) {
         Ok(data) => bytes_out(data, out_len),
         Err(e) => fail(e, std::ptr::null_mut()),
+    }
+}
+
+/// 1 when `retichat_rfed_distro_announce` would wait now, as the Distro Address
+/// has no network stamp yet. It is being made from then on. Else 0, or -1.
+#[no_mangle]
+pub extern "C" fn retichat_rfed_distro_announce_waits(distro: u64) -> i32 {
+    let Some(distro) = identity(distro) else { return fail("invalid distro handle", -1) };
+    match rfed_app::distro_announce_waits(&distro) {
+        Ok(waits) => waits as i32,
+        Err(e) => fail(e, -1),
     }
 }
 

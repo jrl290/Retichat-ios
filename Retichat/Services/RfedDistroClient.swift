@@ -508,7 +508,7 @@ final class RfedDistroClient: ObservableObject {
         let dayGone = Date().timeIntervalSince(lastAnnounce(node: node)) >= 24 * 3600
         if !holdsAnnounce || dayGone {
             // A refused announce is not fatal (`publishAnnounce`): the next hello a day on hands one in.
-            _ = await publishAnnounce(k, at: node)
+            _ = await announceWithoutWaiting(k, at: node)
         } else if serving {
             status.announced = true
         }
@@ -556,7 +556,7 @@ final class RfedDistroClient: ObservableObject {
         }
         guard serving else {
             print("[Distro] registered at the backup node \(node.prefix(8))")
-            _ = await publishAnnounce(k, at: node)
+            _ = await announceWithoutWaiting(k, at: node)
             return true
         }
         registeredKey = k
@@ -566,7 +566,7 @@ final class RfedDistroClient: ObservableObject {
         writePullRoute()
         // The backup holds the same registrations (RfedBackup, §7.3).
         if !atHello { RfedBackup.shared.registrationsChanged() }
-        guard await publishAnnounce(k, at: node) else { return true }
+        guard await announceWithoutWaiting(k, at: node) else { return true }
         if !atHello {
             // Whatever waits for a Distro just adopted: the announce's answer
             // is the readiness event (DESIGN_PRINCIPLES.md §5, §7).
@@ -582,10 +582,14 @@ final class RfedDistroClient: ObservableObject {
             destination: registerDestHex, sources: pullRouteSources))
     }
 
+    /// Where the time of `lastAnnounce` is kept. A new key with the version
+    /// that stamps the announce, so each node is handed one at its next hello.
+    /// The old key, "rfed_distro_announced_", would have it wait up to a day.
+    private func lastAnnounceKey(node: String) -> String { "rfed_distro_announced_stamped_\(node)" }
+
     /// When this device last handed the home node a Distro announce (§5.2).
     private func lastAnnounce(node: String) -> Date {
-        let at = UserDefaults.standard.double(forKey: "rfed_distro_announced_\(node)")
-        return Date(timeIntervalSince1970: at)
+        Date(timeIntervalSince1970: UserDefaults.standard.double(forKey: lastAnnounceKey(node: node)))
     }
 
     /// Hand the node a new announce of the Distro Address (§5.2), carrying
@@ -596,10 +600,25 @@ final class RfedDistroClient: ObservableObject {
     private func publishAnnounce(_ k: RegKey, at node: String? = nil) async -> Bool {
         let node = node ?? RfedLink.serving(rfedNode)
         let serving = node == RfedLink.serving(rfedNode)
-        guard let appData = RfedProtocol.distroAppData(announceName: UserPreferences.shared.announceDisplayName),
-              let announce = RfedProtocol.distroAnnounce(distro: k.handle, appData: appData, ratchet: nil) else {
+        let announceName = UserPreferences.shared.announceDisplayName
+        // Off the main thread: the Distro's first announce waits for its network stamp.
+        let made = await Task.detached(priority: .userInitiated) { () -> Result<Data, DistroOutboxFailure> in
+            guard let appData = RfedProtocol.distroAppData(announceName: announceName),
+                  let announce = RfedProtocol.distroAnnounce(distro: k.handle, appData: appData, ratchet: nil) else {
+                return .failure(DistroOutboxFailure(message: DistroMessageFFI.rnsLastError()))
+            }
+            return .success(announce)
+        }.value
+        guard isCurrent(k) else {
+            print("[Distro] announce dropped: superseded")
+            return false
+        }
+        let announce: Data
+        switch made {
+        case .success(let data): announce = data
+        case .failure(let failure):
             status.announced = false
-            status.lastError = "announce payload: \(RetichatBridge.shared.rnsLastError() ?? "unknown error")"
+            status.lastError = "announce payload: \(failure.message)"
             print("[Distro] \(status.lastError ?? "")")
             return false
         }
@@ -611,7 +630,7 @@ final class RfedDistroClient: ObservableObject {
         let verdict = RfedProtocol.accepted("/distro/announce", aresp)
         if verdict.ok {
             if serving { status.announced = true }
-            UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "rfed_distro_announced_\(node)")
+            UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: lastAnnounceKey(node: node))
             print("[Distro] RFed \(node.prefix(8)) accepted the Distro's announce")
         } else {
             // Not fatal: registration stands and fan-out still works for anyone
@@ -626,6 +645,15 @@ final class RfedDistroClient: ObservableObject {
         return true
     }
 
+    /// `publishAnnounce` for a caller with more to do, such as the pulls after
+    /// a hello. The Distro's first announce waits seconds for its network
+    /// stamp, so then it goes by itself, to the backup node too.
+    private func announceWithoutWaiting(_ k: RegKey, at node: String) async -> Bool {
+        guard RfedProtocol.distroAnnounceWaits(distro: k.handle) else { return await publishAnnounce(k, at: node) }
+        if node == RfedLink.serving(rfedNode) { republishAnnounce() }
+        return true
+    }
+
     /// The Announce Display Name changed (Settings): the Distro's announce
     /// is made here and handed to RFed, so hand RFed a new one now, as every
     /// delivery destination must carry the change (§2.2, RFed §5.2 "whenever
@@ -636,7 +664,7 @@ final class RfedDistroClient: ObservableObject {
     func republishAnnounce() {
         guard let k = currentKey(), registeredKey == k else { return }
         let backup = UserPreferences.shared.effectiveRfedBackupNodeIdentityHash
-        if !backup.isEmpty { UserDefaults.standard.removeObject(forKey: "rfed_distro_announced_\(backup)") }
+        if !backup.isEmpty { UserDefaults.standard.removeObject(forKey: lastAnnounceKey(node: backup)) }
         Task { [weak self] in
             _ = await self?.publishAnnounce(k)
             RfedBackup.shared.announceChanged()

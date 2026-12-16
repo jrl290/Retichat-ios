@@ -902,8 +902,9 @@ func testTheSettings() {
             && before(nseStart, "client.setAnnounceDisplayName(PendingNotification.readAnnounceDisplayName())",
                       "client.setDeliveryCallbackReceipt(nseDeliveryTrampoline)"),
           "the NSE's copy of the delivery destination answers path requests with the name (review IOS-DN-1)")
-    check(source("Retichat/Services/RfedDistroClient.swift").contains(
-            "announceName: UserPreferences.shared.announceDisplayName"),
+    check(before(body(source("Retichat/Services/RfedDistroClient.swift"), "private func publishAnnounce("),
+                 "let announceName = UserPreferences.shared.announceDisplayName",
+                 "RfedProtocol.distroAppData(announceName: announceName)"),
           "the distro's pre-signed announce carries it too (§2.2)")
 }
 

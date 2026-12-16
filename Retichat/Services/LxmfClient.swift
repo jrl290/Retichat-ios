@@ -62,6 +62,11 @@ struct LxmfClientConfig: Sendable {
     /// rotates a ratchet and never writes the App Group ratchet file; it
     /// reloads the app's mirror when a message needs a newer ratchet.
     var ratchetsFrozen: Bool = false
+
+    /// Whether this stack makes the network stamps its announces need on
+    /// Reticulum 1.6, seconds of work for each address, once. The NSE does
+    /// not: it uses those the app made (PendingNotification.syncStorageToAppGroup).
+    var makesAnnounceStamps: Bool = true
 }
 
 // MARK: - LxmfClient
@@ -237,6 +242,7 @@ final class LxmfClient: @unchecked Sendable {
     /// After this returns the network interfaces are connecting and the
     /// router is ready to receive messages once callbacks are wired.
     nonisolated static func start(config: LxmfClientConfig) throws -> LxmfClient {
+        retichat_use_network_stamps(config.makesAnnounceStamps ? 1 : 0)
         let h = config.configDir.withCString { dir in
             config.storagePath.withCString { store in
                 config.identityPath.withCString { id in

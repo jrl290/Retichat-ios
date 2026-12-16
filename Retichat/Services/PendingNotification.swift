@@ -418,10 +418,11 @@ nonisolated enum PendingNotification {
     }
 
     /// Sync the Reticulum path table into the App Group so the NSE stack can
-    /// find routes immediately. Known identities go by
+    /// find routes immediately, and the network stamps of this device's
+    /// addresses, which the NSE's announces carry. Known identities go by
     /// RetichatBridge.snapshotKnownDestinations.
-    static func syncStorageToAppGroup(from storageDir: String) {
-        guard let dir = nseStorageDir() else { return }
+    static func syncStorageToAppGroup(from storageDir: String, to nseStorageDir: String? = nil) {
+        guard let dir = nseStorageDir ?? Self.nseStorageDir() else { return }
         let fm = FileManager.default
         let destStorage = URL(fileURLWithPath: dir)
 
@@ -431,6 +432,14 @@ nonisolated enum PendingNotification {
             guard fm.fileExists(atPath: src.path) else { continue }
             try? fm.removeItem(at: dst)
             try? fm.copyItem(at: src, to: dst)
+        }
+
+        // An address's stamp never changes, so one that is there stays.
+        let stamps = URL(fileURLWithPath: storageDir).appendingPathComponent("stamps")
+        let nseStamps = destStorage.appendingPathComponent("stamps")
+        try? fm.createDirectory(at: nseStamps, withIntermediateDirectories: true)
+        for name in (try? fm.contentsOfDirectory(atPath: stamps.path)) ?? [] where name.hasSuffix(".dstamp") {
+            try? fm.copyItem(at: stamps.appendingPathComponent(name), to: nseStamps.appendingPathComponent(name))
         }
     }
 

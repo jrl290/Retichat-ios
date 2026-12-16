@@ -296,6 +296,12 @@ enum RfedProtocol {
         return taking(ptr, len)
     }
 
+    /// Whether `distroAnnounce` would wait for the Distro Address's network
+    /// stamp. It is being made from then on.
+    nonisolated static func distroAnnounceWaits(distro: UInt64) -> Bool {
+        retichat_rfed_distro_announce_waits(distro) == 1
+    }
+
     nonisolated static func distroAnnounce(distro: UInt64, appData: Data?, ratchet: Data?) -> Data? {
         var len: UInt32 = 0
         let app = appData ?? Data()
