@@ -58,12 +58,6 @@ pub const HELD: u8 = 1;
 /// ... and it is back: it reaches RFed again, or its offline toggle is off.
 pub const BACK: u8 = 2;
 
-/// Whether the announces of an offline address and of its lookup address carry
-/// a network stamp. They do not yet: versions before Android 0.2.0 and iOS 2.0
-/// read nothing from them when 18 bytes follow the app_data. So two phones
-/// that only a Reticulum 1.6 node connects do not reach each other this way.
-const STAMPED: bool = false;
-
 const DEST_LEN: usize = 16;
 
 /// The offline address's aspects.
@@ -421,7 +415,9 @@ pub fn hold(
             default_app_data: Some(offline_app_data(random, back)),
             on_packet: Some(on_packet),
             requests: vec![(DIRECT_PATH.to_string(), on_request)],
-            stamps_announces: STAMPED,
+            // Versions before Android 0.2.0 and iOS 2.0 read nothing from an
+            // announce when a network stamp follows its app_data.
+            unstamped_too: true,
         }) {
             if !already {
                 if let Ok(mut pairs) = HELD_PAIRS.lock() {
@@ -441,7 +437,9 @@ pub fn hold(
             default_app_data: Some(lookup_app_data(lookup)),
             on_packet: None,
             requests: Vec::new(),
-            stamps_announces: STAMPED,
+            // Versions before Android 0.2.0 and iOS 2.0 read nothing from an
+            // announce when a network stamp follows its app_data.
+            unstamped_too: true,
         })
         .map_err(|e| format!("the lookup address could not be held: {e}"))?;
     }
