@@ -100,7 +100,7 @@ Retichat was built for people who believe privacy isn't a feature — it's a rig
 Works Across Platforms
 
 **Body:**
-Retichat communicates using open protocols, making it interoperable with the broader Reticulum ecosystem. Chat with anyone running a compatible client — including Sideband, NomadNet, and custom LXMF applications — on any platform.
+Retichat communicates using open protocols. Chat with people on Sideband, NomadNet and other LXMF clients, on any platform.
 
 Available for **iOS** and **Android**.
 
@@ -125,7 +125,7 @@ Available for **iOS** and **Android**.
 No. Your identity is generated entirely on your device. There is no registration process.
 
 **Can I message people who aren't using Retichat?**
-Yes — Retichat uses the standard LXMF protocol, so you can communicate with anyone on a compatible client such as Sideband or NomadNet.
+Yes. Retichat uses the standard LXMF protocol, so you can write to people on Sideband, NomadNet and other LXMF clients. Versions up to 2.0 can't exchange direct messages with a client on Reticulum 1.6.2's default settings.
 
 **Does Retichat work without the internet?**
 Yes. You can communicate over local WiFi networks or LoRa radio mesh using RNode hardware, with no internet connection required.
