@@ -290,6 +290,7 @@ nonisolated private enum PropagationLinkTarget {
         if status == RetichatBridge.appLinkActive {
             print("[DistroOutbox] propagation link established \(id.prefix(8))")
             current.outbox.spawn { await current.outbox.onLinkEstablished(id) }
+            Task { @MainActor in DistroOutboxRuntime.shared.onPropagationLink?(dest) }
         } else if status == RetichatBridge.appLinkRecovered {
             print("[DistroOutbox] propagation link recovered \(id.prefix(8))")
             current.outbox.spawn { await current.outbox.onLinkRecovered(id) }
@@ -339,6 +340,10 @@ final class DistroOutboxRuntime: ObservableObject {
     /// The last thing the outbox said as an error (an upload not proved, a write
     /// refused), for a screen that shows it.
     @Published fileprivate(set) var lastError: String?
+
+    /// Called with the destination of the link followed here each time it comes up
+    /// (ChatRepository.propagationLinkCameUp).
+    var onPropagationLink: ((Data) -> Void)?
 
     private var container: ModelContainer?
     private var outbox: DistroOutbox?
@@ -498,6 +503,7 @@ final class DistroOutboxRuntime: ObservableObject {
         let port = port
         if let held = port.held(), held.active {
             outbox.spawn { await outbox.onLinkEstablished(held.id) }
+            if let dest = port.linkDest() { onPropagationLink?(dest) }
         }
     }
 

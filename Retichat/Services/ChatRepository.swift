@@ -922,6 +922,19 @@ final class ChatRepository: ObservableObject, MessageCallback, AnnounceCallback,
         // 2026-10-23 it ran a second after this, which on a Bluetooth
         // relaunch is before the RTNode link is up, so it reached nothing and
         // the next sync was 5 min away.
+        // A propagation node set in Settings has no hello: it is asked each
+        // time its link comes up.
+        DistroOutboxRuntime.shared.onPropagationLink = { [weak self] dest in
+            self?.propagationLinkCameUp(dest)
+        }
+    }
+
+    /// The link to the propagation node at `dest` came up. The one set in
+    /// Settings is asked now what it holds for this device.
+    private func propagationLinkCameUp(_ dest: Data) {
+        guard dest.hexString == UserPreferences.normalizedHex(prefs.rfedLxmfPropOverride) else { return }
+        print("[Retichat] the link to the propagation node \(dest.hexString.prefix(8)) is up: fetching what it holds")
+        pollPropagationNode(force: true)
     }
 
     /// Write the full propagation node list to the App Group so the NSE can

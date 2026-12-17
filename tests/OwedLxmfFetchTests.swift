@@ -113,6 +113,25 @@ func testTheWiring() {
           "dropped when the node in use changes, and when the stack stops")
 }
 
+/// A propagation node set in Settings has no hello to say that messages wait
+/// there. On a network with no RFed node the app fetched from it 5 minutes
+/// after its start (an iPad, 2026-12-17).
+func testASetNodeIsAskedWhenItsLinkComesUp() {
+    let runtime = source("Retichat/Services/DistroOutboxRuntime.swift")
+    let deliver = body(runtime, "static func deliver(dest: Data, status: UInt8, linkId: Data?) {")
+    check(before(deliver, "if status == RetichatBridge.appLinkActive {", "Task { @MainActor in DistroOutboxRuntime.shared.onPropagationLink?(dest) }")
+              && before(deliver, "Task { @MainActor in DistroOutboxRuntime.shared.onPropagationLink?(dest) }", "status == RetichatBridge.appLinkRecovered"),
+          "a new link to the propagation node is told")
+    check(body(runtime, "private func listen(_ outbox: DistroOutbox, generation mine: Int) {")
+              .contains("if let dest = port.linkDest() { onPropagationLink?(dest) }"),
+          "a link up before the app listened is told too")
+    let repo = source("Retichat/Services/ChatRepository.swift")
+    check(body(repo, "private func startPropagationPolling() {").contains("self?.propagationLinkCameUp(dest)"), "the repository hears of it")
+    let cameUp = body(repo, "private func propagationLinkCameUp(_ dest: Data) {")
+    check(before(cameUp, "guard dest.hexString == UserPreferences.normalizedHex(prefs.rfedLxmfPropOverride) else { return }", "pollPropagationNode(force: true)"),
+          "and fetches, only from the node set in Settings: at an RFed node the hello decides")
+}
+
 @main
 enum OwedLxmfFetchTests {
     static func main() {
@@ -120,6 +139,7 @@ enum OwedLxmfFetchTests {
         testOneFetchIsOwed()
         testItIsDroppedWhenTheNodeInUseChangesOrTheStackStops()
         testTheWiring()
+        testASetNodeIsAskedWhenItsLinkComesUp()
         if failures.isEmpty {
             print("all owed LXMF fetch tests passed")
             exit(0)
