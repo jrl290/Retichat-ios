@@ -145,15 +145,15 @@ fn main() {
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 let terms = rfed::heard_propagation(&node_identity);
-                // The cost an upload on the link goes at: for now what LXMF
-                // takes at the node (its cost less its flexibility), until the
-                // standard says where the node gives it.
+                // The stamp an upload on the link goes with, as the apps make
+                // it: what LXMF takes at the node, and never below what other
+                // nodes take it from this one at.
                 if let Some(terms) = terms {
                     client
-                        .set_propagation_carrier(Some(retichat_ffi::rfed::rfed_carrier(&node_identity, terms.asks())))
+                        .set_propagation_carrier(Some(retichat_ffi::rfed::rfed_carrier(&node_identity, terms.stamps())))
                         .expect("the carrier at the node's cost");
                 }
-                say(json!({"event": "terms", "ok": terms.is_some(), "asks": terms.map(|t| t.asks()), "cost": terms.map(|t| t.cost)}));
+                say(json!({"event": "terms", "ok": terms.is_some(), "asks": terms.map(|t| t.asks()), "stamps": terms.map(|t| t.stamps()), "cost": terms.map(|t| t.cost)}));
             }
             ["SEND", dest, text @ ..] => {
                 let Some(dest) = rfed_app::unhex(dest).filter(|d| d.len() == 16) else {

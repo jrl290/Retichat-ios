@@ -344,9 +344,9 @@ final class LxmfClient: @unchecked Sendable {
 
     /// Carry the router's LXMF propagation (its uploads and its message get) on
     /// the held link to the RFed node of identity hash `nodeIdentity`, each
-    /// upload stamped at `stampCost`, the cost the node takes an upload at on
-    /// the link (RFed-spec-next RFed.md §8; app-links `rfed::carry_upload`,
-    /// `rfed::carry_get`); nil removes the carrier, and the router links to
+    /// upload stamped at `stampCost` (RFed-spec-next RFed.md §8; app-links
+    /// `PropagationTerms::stamps`, `rfed::carry_upload`, `rfed::carry_get`);
+    /// nil removes the carrier, and the router links to
     /// `lxmf.propagation` as LXMF does. True when a carrier reaches a node.
     @discardableResult
     func setRfedCarrier(nodeIdentity: Data?, stampCost: UInt32) -> Bool {

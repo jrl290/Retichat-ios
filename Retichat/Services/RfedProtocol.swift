@@ -77,8 +77,11 @@ enum RfedProtocol {
         /// The cost of a post in the default tier; nil when none is asked.
         let cost: Int?
         let backup: Bool
-        /// What LXMF takes a stamp at there (its cost less its flexibility).
+        /// What LXMF takes a stamp at there (its cost less its flexibility): for Distro Sync (§5.5).
         let lxmfAsks: Int?
+        /// The stamp of a message left there (§8): never below what LXMF's nodes
+        /// take from one another on their defaults, so that it gets to them too.
+        let lxmfStamps: Int?
         let name: String?
     }
 
@@ -96,6 +99,7 @@ enum RfedProtocol {
                     cost: object["cost"] as? Int,
                     backup: object["backup"] as? Bool ?? false,
                     lxmfAsks: object["lxmf_asks"] as? Int,
+                    lxmfStamps: object["lxmf_stamps"] as? Int,
                     name: object["name"] as? String)
     }
 

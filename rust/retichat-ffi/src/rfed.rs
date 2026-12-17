@@ -103,7 +103,7 @@ fn addresses(ptr: *const u8, len: u32) -> Vec<Address> {
 
 /// What the app knows of the node whose identity hash is `node_identity`
 /// (16 bytes), as JSON: `link`, `propagation`, `heard`, `name`, `cost`,
-/// `version`, `backup`, `usable`, `lxmf_asks`, `lxmf_limit`.
+/// `version`, `backup`, `usable`, `lxmf_asks`, `lxmf_stamps`, `lxmf_limit`.
 #[no_mangle]
 pub extern "C" fn retichat_rfed_node(node_identity: *const u8, len: u32) -> *mut c_char {
     let node = bytes(node_identity, len);
@@ -279,8 +279,8 @@ pub fn rfed_carrier(node_identity: &[u8], stamp_cost: u32) -> PropagationCarrier
 }
 
 /// Carry the router's LXMF propagation on the held link to the node whose
-/// identity hash is `node_identity`, each upload stamped at `stamp_cost`, the
-/// cost the node takes an upload at on the link; with no node (NULL or 0
+/// identity hash is `node_identity`, each upload stamped at `stamp_cost`
+/// (`lxmf_stamps` of [`retichat_rfed_node`]); with no node (NULL or 0
 /// bytes) remove the carrier, and the router links to `lxmf.propagation` as
 /// LXMF does. 1 when a carrier reaches a node after the call, 0 when none
 /// does, -1 on error. Set it again when that cost changes.

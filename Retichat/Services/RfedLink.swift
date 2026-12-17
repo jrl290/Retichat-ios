@@ -576,8 +576,8 @@ final class RfedPropagationCarrier {
         owedFetch = nil
     }
 
-    /// Set the router's carrier to `nodeHex`'s rfed.link at the cost LXMF's
-    /// announce there asks, or take it away from a node of an old version;
+    /// Set the router's carrier to `nodeHex`'s rfed.link at the stamp LXMF's
+    /// announce there calls for (`lxmfStamps`), or take it away from a node of an old version;
     /// only for the node this device propagates through (Settings, else the
     /// default; the backup node in its place while the backup is activated,
     /// RFed-spec-next RFed.md §7.3). True when the carrier is set.
@@ -592,8 +592,8 @@ final class RfedPropagationCarrier {
               let identity = Data(hexString: node), identity.count == 16 else { return false }
         let known = RfedProtocol.node(identityHex: node)
         var cost: UInt32?
-        if let known, !(known.heard && !known.usable), let asks = known.lxmfAsks {
-            cost = UInt32(max(0, asks))
+        if let known, !(known.heard && !known.usable), let stamps = known.lxmfStamps {
+            cost = UInt32(max(0, stamps))
         }
         if cost == nil, known?.lxmfAsks == nil {
             // LXMF's terms are read from its announce (§8): asked for here,

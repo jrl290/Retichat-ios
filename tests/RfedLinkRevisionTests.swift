@@ -95,9 +95,9 @@ check(syncAt != nil && bindersAt != nil && syncAt!.lowerBound < bindersAt!.lower
       "each ACTIVE edge syncs the carrier before the binders run")
 let sync = link.components(separatedBy: "func sync(nodeHex: String, client given: LxmfClient? = nil) -> Bool {").dropFirst().first?
     .components(separatedBy: "\n    }\n").first ?? ""
-check(sync.contains("if let known, !(known.heard && !known.usable), let asks = known.lxmfAsks {")
+check(sync.contains("if let known, !(known.heard && !known.usable), let stamps = known.lxmfStamps {")
           && sync.contains("client.setRfedCarrier(nodeIdentity: cost != nil ? identity : nil, stampCost: cost ?? 0)"),
-      "the carrier is set at what LXMF's announce asks less its flexibility, and not for an old-version node")
+      "the carrier is set at the stamp every node on LXMF's defaults takes, and not for an old-version node")
 check(sync.contains("_ = RetichatBridge.shared.transportRequestPath(destHash: propagation)")
           && link.contains("RfedProtocol.onPropagationHeard { node in\n            Task { @MainActor in RfedPropagationCarrier.shared.sync(nodeHex: node) }"),
       "until LXMF's terms are heard no carrier is set: the path is asked for, and the announce's arrival sets it")
