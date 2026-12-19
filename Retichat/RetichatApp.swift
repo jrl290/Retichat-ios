@@ -138,7 +138,10 @@ class RetichatAppDelegate: NSObject, UIApplicationDelegate {
                 }
             }
         }
-        if BluetoothRestoration.startsStackAtLaunch(savedRNode: repository.hasEnabledRNode,
+        // A saved RNode counts only with "RNodes in the background" on: off,
+        // its link was let go before the app was suspended, so iOS has none
+        // to relaunch it for (BluetoothRestoration.releasesRNodes).
+        if BluetoothRestoration.startsStackAtLaunch(savedRNode: repository.hasEnabledRNode && UserPreferences.shared.rnodeBackgroundEnabled,
                                                     rtnodeSwitchOn: UserPreferences.shared.rtnodeBluetoothEnabled) {
             launchLog.notice("Bluetooth radio configured: starting the stack at launch")
             repository.startService()
@@ -282,6 +285,7 @@ class RetichatAppDelegate: NSObject, UIApplicationDelegate {
             // suspended would otherwise wait until the 5-minute timer fires).
             repository?.psyncNeededOnForeground = true
             guard let self else { return }
+            self.releaseRNodesIfOff()
             if self.bgTaskId != .invalid {
                 UIApplication.shared.endBackgroundTask(self.bgTaskId)
                 self.bgTaskId = .invalid
@@ -306,6 +310,8 @@ class RetichatAppDelegate: NSObject, UIApplicationDelegate {
             // Persist path table and ratchets to disk before suspension
             repository.persist()
 
+            self.releaseRNodesIfOff()
+
             // End background task
             if self.bgTaskId != .invalid {
                 UIApplication.shared.endBackgroundTask(self.bgTaskId)
@@ -319,6 +325,16 @@ class RetichatAppDelegate: NSObject, UIApplicationDelegate {
             UIApplication.shared.endBackgroundTask(bgTaskId)
             bgTaskId = .invalid
         }
+    }
+
+    /// At the end of a background run, with "RNodes in the background" off:
+    /// let the RNodes go, so that their traffic does not wake the suspended
+    /// app (BluetoothRestoration.releasesRNodes). The app's return links them
+    /// again (resumeAfterBackground).
+    private func releaseRNodesIfOff() {
+        guard BluetoothRestoration.releasesRNodes(appActive: UIApplication.shared.applicationState == .active,
+                                                  backgroundEnabled: UserPreferences.shared.rnodeBackgroundEnabled) else { return }
+        RNodeInterfaceCoordinator.shared.pauseForBackground()
     }
 }
 
@@ -390,6 +406,8 @@ struct RetichatApp: App {
             case .active:
                 // Stop any in-flight background task
                 appDelegate.endBackgroundExecution()
+                // RNodes let go for the background link again (a no-op when none was).
+                RNodeInterfaceCoordinator.shared.resumeAfterBackground()
 
                 // Clear badge when user opens the app
                 NotificationManager.shared.clearAll()

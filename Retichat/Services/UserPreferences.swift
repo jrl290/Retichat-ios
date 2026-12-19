@@ -63,6 +63,7 @@ final class UserPreferences {
         static let distroLeftIds = "distro_left_ids"
         static let defaultTcpEnabled = "default_tcp_enabled"
         static let rtnodeBluetoothEnabled = "rtnode_bluetooth_enabled"
+        static let rnodeBackgroundEnabled = "rnode_background_enabled"
         static let meshWakeRelayHex = "mesh_wake_relay_hex"
         static let autoInterfaceEnabled = "auto_interface_enabled"
         static let dropAnnounces = "drop_announces"
@@ -190,6 +191,17 @@ final class UserPreferences {
     static func rtnodeBluetoothEnabled(_ defaults: UserDefaults) -> Bool {
         defaults.object(forKey: Keys.rtnodeBluetoothEnabled) != nil
             ? defaults.bool(forKey: Keys.rtnodeBluetoothEnabled) : false
+    }
+
+    /// When true, the saved RNodes stay linked while Retichat is in the
+    /// background. Off by default (James, 2026-12-18): an RNode hands the
+    /// phone every packet it hears, and its firmware sends a channel report
+    /// every few seconds, so a suspended Retichat is woken over and over. Off,
+    /// the RNodes are let go when the background run ends and linked again
+    /// when the app comes back (BluetoothRestoration.releasesRNodes).
+    var rnodeBackgroundEnabled: Bool {
+        get { defaults.bool(forKey: Keys.rnodeBackgroundEnabled) }
+        set { defaults.set(newValue, forKey: Keys.rnodeBackgroundEnabled) }
     }
 
     /// The device's own RFed Notify relay (MeshWake.swift) as last registered

@@ -147,6 +147,9 @@ final class RNodeInterfaceCoordinator: NSObject, ObservableObject {
     /// pending connects iOS kept for us, from willRestoreState until
     /// flushPendingConnects takes them back.
     private var restored: [CBPeripheral] = []
+    /// Let go for the background (pauseForBackground): the slots are kept,
+    /// nothing reconnects until resumeAfterBackground.
+    private var paused = false
 
     // MARK: - Public API
 
@@ -197,6 +200,7 @@ final class RNodeInterfaceCoordinator: NSObject, ObservableObject {
             guard let self = self else { return }
             guard self.started else { return }
             self.started = false
+            self.paused = false
 
             for slot in self.slots.values {
                 slot.pendingReconnect?.cancel()
@@ -229,6 +233,55 @@ final class RNodeInterfaceCoordinator: NSObject, ObservableObject {
             self.slots.removeValue(forKey: uuid)
             self.clearStatus(for: slot.id)
             self.log.info("RNodeInterfaceCoordinator stopped slot id=\(id, privacy: .public)")
+        }
+    }
+
+    /// Let every RNode go for the background, with "RNodes in the background"
+    /// off (BluetoothRestoration.releasesRNodes): each link and pending
+    /// connect is cancelled and its interface deregistered, as a disconnect
+    /// does, but the slots stay and nothing reconnects. iOS then keeps no
+    /// RNode link to wake or relaunch the app for.
+    func pauseForBackground() {
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            guard self.started, !self.paused, !self.slots.isEmpty else { return }
+            self.paused = true
+            for slot in self.slots.values {
+                slot.pendingReconnect?.cancel()
+                slot.pendingReconnect = nil
+                if let p = slot.peripheral {
+                    self.central?.cancelPeripheralConnection(p)
+                }
+                // resumeAfterBackground looks it up again, as start does.
+                slot.peripheral = nil
+                slot.connecting = false
+                slot.subscribed = false
+                slot.registerInFlight = false
+                slot.pendingInboundBytes.removeAll()
+                slot.rxChar = nil
+                self.deregisterInterface(slot: slot)
+                self.setStatus(.idle, for: slot.id)
+            }
+            self.pendingConnects.removeAll()
+            self.log.notice("RNodes let go for the background: \(self.slots.count) slot(s)")
+        }
+    }
+
+    /// The app is back in the foreground: link every RNode let go by
+    /// pauseForBackground again, the way start does. A no-op when none was.
+    func resumeAfterBackground() {
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            guard self.started, self.paused else { return }
+            self.paused = false
+            for slot in self.slots.values {
+                slot.backoffSeconds = 1
+                self.pendingConnects.append(slot.peripheralUUID)
+                self.setStatus(.connecting, for: slot.id)
+            }
+            // Connects now when Bluetooth is on, else at its power-on.
+            self.flushPendingConnects()
+            self.log.notice("RNodes linking again after the background: \(self.slots.count) slot(s)")
         }
     }
 
@@ -294,7 +347,7 @@ final class RNodeInterfaceCoordinator: NSObject, ObservableObject {
         slot.backoffSeconds = RNodeSlotRules.nextBackoff(after: slot.backoffSeconds)
         slot.pendingReconnect?.cancel()
         let work = DispatchWorkItem { [weak self, weak slot] in
-            guard let self = self, let slot = slot, self.started else { return }
+            guard let self = self, let slot = slot, self.started, !self.paused else { return }
             // If we already have a peripheral we previously connected to, reuse it;
             // otherwise re-resolve via retrievePeripherals.
             if slot.peripheral == nil, let central = self.central, central.state == .poweredOn {
@@ -334,6 +387,9 @@ final class RNodeInterfaceCoordinator: NSObject, ObservableObject {
         )
         slot.droppedAfterFailure = false
         slot.failureScheduledRetry = false
+        // Let go for the background (pauseForBackground showed it idle):
+        // nothing reconnects.
+        if paused { return }
         setStatus(outcome.status, for: slot.id)
         if started && outcome.scheduleBackoff {
             scheduleReconnect(slot: slot)
@@ -520,6 +576,11 @@ extension RNodeInterfaceCoordinator: CBCentralManagerDelegate {
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         guard let slot = slots[peripheral.identifier] else { return }
+        // A connect that completed as the RNodes were let go for the background.
+        if paused {
+            central.cancelPeripheralConnection(peripheral)
+            return
+        }
         log.info("BLE connected: '\(slot.name, privacy: .public)'")
         peripheral.delegate = self
         peripheral.discoverServices([NUS.service])

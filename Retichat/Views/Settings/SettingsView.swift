@@ -623,9 +623,52 @@ struct SettingsView: View {
                         }
                         .padding(.vertical, 4)
                     }
+
+                    if vm.pendingInterfaces.contains(where: { $0.kind == .rnode }) {
+                        rnodeBackgroundCard
+                    }
                 }
             }
         }
+    }
+
+    /// "RNodes in the background" (James, 2026-12-18), shown once an RNode is
+    /// set up. Off by default: an RNode hands the phone every packet it hears
+    /// and a channel report every few seconds, and each wakes a suspended
+    /// Retichat. Saved by Apply with no restart, since it is read when a
+    /// background run ends (BluetoothRestoration.releasesRNodes).
+    private var rnodeBackgroundCard: some View {
+        HStack(alignment: .top) {
+            // Lines up with the status dot of the rows above.
+            Color.clear
+                .frame(width: 8, height: 8)
+
+            Image(systemName: "battery.25")
+                .font(.body)
+                .foregroundColor(.retichatOnSurfaceVariant)
+                .frame(width: 18)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("RNodes in the background")
+                    .font(.subheadline)
+                    .foregroundColor(.retichatOnSurface)
+                Text("Off: Retichat uses your RNodes only while it is open. A message that comes over an RNode while Retichat is in the background waits until you open it. Messages over the internet still arrive as notifications.")
+                    .font(.caption)
+                    .foregroundColor(.retichatOnSurfaceVariant)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("On: Retichat stays connected to your RNodes in the background. An RNode hands your phone every packet it hears and a status report every few seconds, and each one wakes Retichat, so this uses a lot of battery. An RTNode does neither.")
+                    .font(.caption)
+                    .foregroundColor(.retichatOnSurfaceVariant)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer()
+
+            Toggle("", isOn: $vm.rnodeBackgroundEnabled)
+                .tint(.retichatPrimary)
+                .labelsHidden()
+        }
+        .padding(.vertical, 4)
     }
 
     /// Toggle card for the invisible default TCP backbones, mirroring

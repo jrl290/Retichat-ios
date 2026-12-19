@@ -60,6 +60,17 @@ func testStartAtLaunch() {
     check(starts(true, true), "and with both")
 }
 
+// James, 2026-12-18: an RNode hands the phone every packet it hears and its
+// firmware sends a channel report every 7.5 s, and each wakes a suspended
+// Retichat. "RNodes in the background", off by default, lets the RNodes go
+// when a background run ends.
+func testRNodesInBackground() {
+    let releases = BluetoothRestoration.releasesRNodes(appActive:backgroundEnabled:)
+    check(releases(false, false), "in the background with the setting off, the RNodes are let go")
+    check(!releases(false, true), "with it on, they stay linked, as before")
+    check(!releases(true, false) && !releases(true, true), "in the foreground they are never let go")
+}
+
 func testStrays() {
     let a = UUID(), b = UUID(), c = UUID()
     check(BluetoothRestoration.strays(restored: [a, b, c], saved: [a, c]) == [b],
@@ -188,15 +199,75 @@ func testAppDelegate() {
           "repository: an enabled saved RNode, as finishStartService picks them")
 }
 
+/// From `marker` to the end of its block (the next line that closes at the
+/// member's indent).
+func block(_ source: String, _ marker: String) -> String {
+    guard let start = source.range(of: marker) else { return "" }
+    let rest = source[start.upperBound...]
+    return String(rest[..<(rest.range(of: "\n    }\n")?.lowerBound ?? rest.endIndex)])
+}
+
+func testRNodesInBackgroundWiring() {
+    guard let coord = read(["Retichat", "Services", "RNodeInterfaceCoordinator.swift"]),
+          let app = read(["Retichat", "RetichatApp.swift"]),
+          let prefs = read(["Retichat", "Services", "UserPreferences.swift"]),
+          let vm = read(["Retichat", "Views", "Settings", "SettingsViewModel.swift"]),
+          let view = read(["Retichat", "Views", "Settings", "SettingsView.swift"]) else { return }
+
+    let pause = member(coord, "func pauseForBackground(")
+    check(ordered(pause, ["self.paused = true", "cancelPeripheralConnection(", "deregisterInterface(slot: slot)"]),
+          "RNode: letting go cancels each link and deregisters its interface")
+    check(pause.contains("pendingReconnect?.cancel()") && pause.contains("pendingConnects.removeAll()"),
+          "RNode: and leaves nothing to reconnect")
+    check(ordered(member(coord, "func resumeAfterBackground("),
+                  ["self.paused = false", "pendingConnects.append(", "flushPendingConnects()"]),
+          "RNode: back in the foreground, every slot is dialled again as start does")
+    check(member(coord, "func scheduleReconnect(").contains("!self.paused"),
+          "RNode: no backoff reconnect while let go")
+    check(member(coord, "func handleDisconnect(").contains("if paused"),
+          "RNode: a disconnect while let go schedules nothing")
+    check(member(coord, "didConnect peripheral:").contains("if paused"),
+          "RNode: a connect completing while let go is cancelled")
+    check(member(coord, "func stop()").contains("self.paused = false"),
+          "RNode: a stopped coordinator starts again not let go")
+
+    let run = member(app, "func beginBackgroundExecution(")
+    check(count(run, "self.releaseRNodesIfOff()") == 2,
+          "app: the RNodes are let go when a background run ends and when it expires")
+    check(ordered(run, ["repository.persist()", "self.releaseRNodesIfOff()", "endBackgroundTask"]),
+          "app: after the run's sends and polls")
+    let release = member(app, "func releaseRNodesIfOff(")
+    check(release.contains("BluetoothRestoration.releasesRNodes(") && release.contains("pauseForBackground()"),
+          "app: by the rule")
+    check(ordered(app, ["case .active:", "RNodeInterfaceCoordinator.shared.resumeAfterBackground()", "case .background:"]),
+          "app: and linked again when it comes back")
+    check(member(app, "didFinishLaunchingWithOptions launchOptions:")
+            .contains("savedRNode: repository.hasEnabledRNode && UserPreferences.shared.rnodeBackgroundEnabled"),
+          "launch: a saved RNode starts the stack at launch only when it is kept in the background")
+
+    check(member(prefs, "var rnodeBackgroundEnabled:").contains("defaults.bool(forKey: Keys.rnodeBackgroundEnabled)"),
+          "setting: off when never set")
+    check(block(vm, "var hasChanges: Bool {").contains("rnodeBackgroundEnabled != originalRnodeBackgroundEnabled"),
+          "settings: a change to it can be applied")
+    check(!block(vm, "var needsRestart: Bool {").contains("rnodeBackgroundEnabled"),
+          "settings: with no restart")
+    check(member(vm, "func apply()").contains("prefs.rnodeBackgroundEnabled = rnodeBackgroundEnabled"),
+          "settings: Apply saves it")
+    check(view.contains("rnodeBackgroundCard") && view.contains("$vm.rnodeBackgroundEnabled"),
+          "settings: the switch is shown")
+}
+
 @main
 enum BluetoothRestorationTests {
     static func main() {
         testIdentifiers()
         testStartAtLaunch()
+        testRNodesInBackground()
         testStrays()
         testRNodeCoordinator()
         testRTNodeCoordinator()
         testAppDelegate()
+        testRNodesInBackgroundWiring()
 
         if failures.isEmpty {
             print("all Bluetooth state restoration tests passed")

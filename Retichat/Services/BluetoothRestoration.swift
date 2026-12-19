@@ -48,6 +48,17 @@ nonisolated enum BluetoothRestoration {
         savedRNode || rtnodeSwitchOn
     }
 
+    /// Whether the saved RNodes are let go when a background run ends: the
+    /// app is not in the foreground and "RNodes in the background" is off
+    /// (UserPreferences.rnodeBackgroundEnabled). An RNode hands the phone
+    /// every packet it hears and a channel report every few seconds, and
+    /// each wakes a suspended app. Let go, the RNodes keep no link for iOS to
+    /// relaunch the app for either, so with the setting off a saved RNode
+    /// does not start the stack at launch (startsStackAtLaunch).
+    static func releasesRNodes(appActive: Bool, backgroundEnabled: Bool) -> Bool {
+        !appActive && !backgroundEnabled
+    }
+
     /// The kept RNode connections no saved RNode wants (its row gone or no
     /// longer readable): dropped, so the radio is not held by a link nothing
     /// uses. In the order given.

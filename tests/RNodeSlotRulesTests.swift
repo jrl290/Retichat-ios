@@ -99,11 +99,15 @@ func testCoordinatorFollowsTheRules() {
 
     // Every link dropped after a failure goes through dropAfterFailure, which
     // marks it for handleDisconnect; stop() and stopSlot() drop the others,
-    // and flushPendingConnects a connection kept across a Bluetooth relaunch
-    // that no slot wants (BluetoothRestorationTests.swift).
+    // flushPendingConnects a connection kept across a Bluetooth relaunch
+    // that no slot wants (BluetoothRestorationTests.swift), pauseForBackground
+    // every link when the RNodes are let go for the background, and
+    // didConnect a connect that completes as they are.
     let drops = coordinator.components(separatedBy: "cancelPeripheralConnection(").count - 1
-    check(drops == 4, "cancelPeripheralConnection only in stop, stopSlot, dropAfterFailure and for a kept stray",
+    check(drops == 6, "cancelPeripheralConnection only in stop, stopSlot, dropAfterFailure, for a kept stray and when let go for the background",
           "found \(drops)")
+    check(body(coordinator, "pauseForBackground").contains("cancelPeripheralConnection("),
+          "the RNodes let go for the background are dropped in pauseForBackground")
     check(body(coordinator, "flushPendingConnects").contains("cancelPeripheralConnection("),
           "the stray is dropped in flushPendingConnects")
     let drop = body(coordinator, "dropAfterFailure")

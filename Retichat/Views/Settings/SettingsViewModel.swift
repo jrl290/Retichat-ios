@@ -43,6 +43,8 @@ class SettingsViewModel: ObservableObject {
     @Published var filterStrangers: Bool
     @Published var defaultTcpEnabled: Bool
     @Published var rtnodeBluetoothEnabled: Bool
+    /// "RNodes in the background", off by default (UserPreferences.rnodeBackgroundEnabled).
+    @Published var rnodeBackgroundEnabled: Bool
     @Published var autoInterfaceEnabled: Bool
     @Published var pendingInterfaces: [PendingInterface]
 
@@ -59,6 +61,7 @@ class SettingsViewModel: ObservableObject {
     private var persistedFilterStrangers: Bool
     private var originalDefaultTcpEnabled: Bool
     private var originalRtnodeBluetoothEnabled: Bool
+    private var originalRnodeBackgroundEnabled: Bool
     private var originalAutoInterfaceEnabled: Bool
     private var originalInterfaces: [PendingInterface]
 
@@ -67,6 +70,7 @@ class SettingsViewModel: ObservableObject {
         namesChanged ||
         filterStrangers != persistedFilterStrangers ||
         backupChanged ||
+        rnodeBackgroundEnabled != originalRnodeBackgroundEnabled ||
         needsRestart
     }
 
@@ -147,6 +151,7 @@ class SettingsViewModel: ObservableObject {
         self.filterStrangers = prefs.filterStrangers
         self.defaultTcpEnabled = prefs.defaultTcpEnabled
         self.rtnodeBluetoothEnabled = prefs.rtnodeBluetoothEnabled
+        self.rnodeBackgroundEnabled = prefs.rnodeBackgroundEnabled
         self.autoInterfaceEnabled = prefs.autoInterfaceEnabled
         self.originalAnnounceDisplayName = prefs.announceDisplayName
         self.originalMessageDisplayName = prefs.messageDisplayName
@@ -160,6 +165,7 @@ class SettingsViewModel: ObservableObject {
         self.persistedFilterStrangers = prefs.filterStrangers
         self.originalDefaultTcpEnabled = prefs.defaultTcpEnabled
         self.originalRtnodeBluetoothEnabled = prefs.rtnodeBluetoothEnabled
+        self.originalRnodeBackgroundEnabled = prefs.rnodeBackgroundEnabled
         self.originalAutoInterfaceEnabled = prefs.autoInterfaceEnabled
         self.pendingInterfaces = []
         self.originalInterfaces = []
@@ -190,6 +196,8 @@ class SettingsViewModel: ObservableObject {
         prefs.channelDisplayName = channelDisplayName
         prefs.defaultTcpEnabled = defaultTcpEnabled
         prefs.rtnodeBluetoothEnabled = rtnodeBluetoothEnabled
+        // Read when a background run ends: no restart.
+        prefs.rnodeBackgroundEnabled = rnodeBackgroundEnabled
         prefs.autoInterfaceEnabled = autoInterfaceEnabled
         prefs.rfedNodeIdentityHash = rfedNodeIdentityHash
         // lxmf.propagation is derived from the node when it is used
@@ -262,6 +270,7 @@ class SettingsViewModel: ObservableObject {
         UserPreferences.shared.defaultTcpEnabled = originalDefaultTcpEnabled
         rtnodeBluetoothEnabled = originalRtnodeBluetoothEnabled
         UserPreferences.shared.rtnodeBluetoothEnabled = originalRtnodeBluetoothEnabled
+        rnodeBackgroundEnabled = originalRnodeBackgroundEnabled
         autoInterfaceEnabled = originalAutoInterfaceEnabled
         UserPreferences.shared.autoInterfaceEnabled = originalAutoInterfaceEnabled
         pendingInterfaces = originalInterfaces
@@ -298,6 +307,7 @@ class SettingsViewModel: ObservableObject {
         persistedFilterStrangers = filterStrangers
         originalDefaultTcpEnabled = defaultTcpEnabled
         originalRtnodeBluetoothEnabled = rtnodeBluetoothEnabled
+        originalRnodeBackgroundEnabled = rnodeBackgroundEnabled
         originalAutoInterfaceEnabled = autoInterfaceEnabled
         originalInterfaces = pendingInterfaces
     }
