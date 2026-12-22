@@ -652,7 +652,7 @@ struct SettingsView: View {
                 Text("RNodes in the background")
                     .font(.subheadline)
                     .foregroundColor(.retichatOnSurface)
-                Text("Off: Retichat uses your RNodes only while it is open. A message that comes over an RNode while Retichat is in the background waits until you open it. Messages over the internet still arrive as notifications.")
+                Text("Off: Retichat uses your RNodes only while it is open. While it is in the background, nothing reaches it over them: a message sent to you then arrives when you open Retichat if the sender's app left it at a propagation node. Messages over the internet still arrive as notifications.")
                     .font(.caption)
                     .foregroundColor(.retichatOnSurfaceVariant)
                     .fixedSize(horizontal: false, vertical: true)
