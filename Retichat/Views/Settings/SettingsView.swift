@@ -580,6 +580,12 @@ struct SettingsView: View {
                                 Text(interfaceSubtitle(for: iface))
                                     .font(.caption)
                                     .foregroundColor(.retichatOnSurfaceVariant)
+                                if iface.type == InterfaceKind.rnode.rawValue,
+                                   rnodeCoord.status(forID: iface.id) == .notAnswering {
+                                    Text("Not answering: restart the RNode")
+                                        .font(.caption)
+                                        .foregroundColor(.retichatError)
+                                }
                             }
 
                             Spacer()
@@ -939,6 +945,8 @@ struct SettingsView: View {
                 // succeeded out-of-band (e.g. after a restart) — prefer the
                 // authoritative transport view if it says online.
                 return transportOnline == true ? .retichatSuccess : .retichatError
+            case .notAnswering:
+                return .retichatError
             case .idle:
                 if transportOnline == true { return .retichatSuccess }
                 if transportOnline == false { return .retichatError }

@@ -9,6 +9,13 @@
 // refused subscription (an unpaired radio) had just set: the comment says
 // "Don't keep hammering BLE — back off hard".
 //
+// A failed setup (the RNode did not identify itself) is retried by a timer,
+// which does not run while iOS suspends the app: on 2026-12-29, with
+// Retichat in the background, the retry after four failed setups ("in 16s")
+// never ran until Retichat was opened. In the background a failed setup now
+// reconnects at once through iOS, and three in a row stop the tries until
+// Retichat is opened (James: "Yes, build them").
+//
 // Run from the workspace root with:
 //
 //   swiftc -o /private/tmp/claude-501/rnode-slot-rules \
@@ -55,6 +62,32 @@ func testAfterDisconnect() {
     check(outcome(error: true, afterFailure: true, retryScheduled: true)
               == RNodeDisconnectOutcome(status: .failed, scheduleBackoff: false),
           "an error on that drop changes neither")
+}
+
+// MARK: - After a failed setup
+
+func testAfterFailedSetup() {
+    check(RNodeSlotRules.failedSetupsBeforeStop == 3, "three failed setups in a row stop the tries")
+    check(RNodeSlotRules.afterFailedSetup(failuresInRow: 1, appActive: true) == .backoff,
+          "in front, a failed setup is tried again after the backoff")
+    check(RNodeSlotRules.afterFailedSetup(failuresInRow: 1, appActive: false) == .reconnectNow,
+          "in the background, a failed setup reconnects at once: no timer runs while iOS suspends the app")
+    check(RNodeSlotRules.afterFailedSetup(failuresInRow: 2, appActive: false) == .reconnectNow,
+          "so does the second")
+    check(RNodeSlotRules.afterFailedSetup(failuresInRow: 3, appActive: false) == .stop,
+          "the third in a row stops, in the background")
+    check(RNodeSlotRules.afterFailedSetup(failuresInRow: 3, appActive: true) == .stop,
+          "and in front")
+
+    func outcome(_ action: RNodeFailedSetupAction) -> RNodeDisconnectOutcome {
+        RNodeSlotRules.afterDisconnect(error: false, droppedAfterFailure: true, failureScheduledRetry: false, failedSetup: action)
+    }
+    check(outcome(.stop) == RNodeDisconnectOutcome(status: .notAnswering, scheduleBackoff: false),
+          "stopped: shown as not answering, nothing scheduled", "\(outcome(.stop))")
+    check(outcome(.reconnectNow) == RNodeDisconnectOutcome(status: .failed, scheduleBackoff: false, reconnectNow: true),
+          "reconnecting at once: failed, and no timer", "\(outcome(.reconnectNow))")
+    check(outcome(.backoff) == RNodeDisconnectOutcome(status: .failed, scheduleBackoff: true),
+          "in front: failed, and the backoff as before", "\(outcome(.backoff))")
 }
 
 func testRetryTimes() {
@@ -123,12 +156,35 @@ func testCoordinatorFollowsTheRules() {
           "a new attempt starts unmarked")
     check(body(coordinator, "scheduleReconnect").contains("RNodeSlotRules.nextBackoff(after: slot.backoffSeconds)"),
           "the reconnect backoff is the rules'")
+
+    check(register.contains("RNodeSlotRules.afterFailedSetup("), "a failed configure decides by the rules")
+    check(register.contains("slot.failedSetupsInRow = 0"), "a successful setup sets the failures in a row back to 0")
+    check(disconnect.contains("outcome.reconnectNow") && disconnect.contains("connect(slot: slot)"),
+          "handleDisconnect reconnects at once when the rules say so")
+    let opened = body(coordinator, "setAppActive")
+    check(opened.contains("stoppedNotAnswering") && opened.contains("connect(slot: slot)"),
+          "being opened tries a stopped RNode again")
+    check(body(coordinator, "resumeAfterBackground").contains("slot.stoppedNotAnswering = false"),
+          "so does linking again after being let go for the background")
+    check(body(coordinator, "connect").contains("slot.failedSetupAction = nil"),
+          "a new attempt starts without a failed-setup decision")
+    check(body(coordinator, "scheduleReconnect").contains("!slot.stoppedNotAnswering"),
+          "no timer reconnects a stopped RNode")
+
+    let settings = (try? sourceFile(["Retichat", "Views", "Settings", "SettingsView.swift"])) ?? ""
+    check(settings.contains("Text(\"Not answering: restart the RNode\")"),
+          "Network Interfaces says to restart a stopped RNode")
+    check(settings.contains("case .notAnswering:\n                return .retichatError"), "with a red dot")
+    let app = (try? sourceFile(["Retichat", "RetichatApp.swift"])) ?? ""
+    check(app.contains("RNodeInterfaceCoordinator.shared.setAppActive(phase == .active)"),
+          "the app tells the coordinator whether it is in front")
 }
 
 @main
 enum RNodeSlotRulesTests {
     static func main() {
         testAfterDisconnect()
+        testAfterFailedSetup()
         testRetryTimes()
         testCoordinatorFollowsTheRules()
 

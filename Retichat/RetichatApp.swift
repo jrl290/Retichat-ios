@@ -401,6 +401,12 @@ struct RetichatApp: App {
         .onChange(of: scenePhase, initial: true) { _, phase in
             NotificationManager.shared.appActive = phase == .active
         }
+        // How a failed RNode setup is retried, and when an RNode stopped as
+        // not answering is tried again (on being opened); `initial`, so it
+        // holds from launch.
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            RNodeInterfaceCoordinator.shared.setAppActive(phase == .active)
+        }
         .onChange(of: scenePhase) { _, phase in
             switch phase {
             case .active:

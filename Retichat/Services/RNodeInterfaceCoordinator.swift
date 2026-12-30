@@ -82,6 +82,14 @@ private final class RNodeSlot {
     /// .failed and, if the failure scheduled its own retry, that retry.
     var droppedAfterFailure: Bool = false
     var failureScheduledRetry: Bool = false
+    /// Failed setups in a row (RNodeSlotRules.afterFailedSetup); a successful
+    /// setup sets it back to 0.
+    var failedSetupsInRow: Int = 0
+    /// What the last failed setup chose, for the disconnect that follows it.
+    var failedSetupAction: RNodeFailedSetupAction?
+    /// Stopped after failed setups (.notAnswering): tried again when the app
+    /// is opened (setAppActive, resumeAfterBackground).
+    var stoppedNotAnswering: Bool = false
 
     init(id: String, name: String, peripheralUUID: UUID, profile: RNodeInterfaceProfile) {
         self.id = id
@@ -150,6 +158,9 @@ final class RNodeInterfaceCoordinator: NSObject, ObservableObject {
     /// Let go for the background (pauseForBackground): the slots are kept,
     /// nothing reconnects until resumeAfterBackground.
     private var paused = false
+    /// Retichat is in front (scenePhase .active), as RetichatApp tells it.
+    /// False until told, as in a relaunch for Bluetooth in the background.
+    private var appActive = false
 
     // MARK: - Public API
 
@@ -276,12 +287,34 @@ final class RNodeInterfaceCoordinator: NSObject, ObservableObject {
             self.paused = false
             for slot in self.slots.values {
                 slot.backoffSeconds = 1
+                slot.failedSetupsInRow = 0
+                slot.stoppedNotAnswering = false
                 self.pendingConnects.append(slot.peripheralUUID)
                 self.setStatus(.connecting, for: slot.id)
             }
             // Connects now when Bluetooth is on, else at its power-on.
             self.flushPendingConnects()
             self.log.notice("RNodes linking again after the background: \(self.slots.count) slot(s)")
+        }
+    }
+
+    /// Whether Retichat is in front (scenePhase .active). A failed setup in
+    /// the background reconnects at once rather than wait on a timer
+    /// (RNodeSlotRules.afterFailedSetup). On being opened, an RNode that was
+    /// stopped as not answering is tried again.
+    func setAppActive(_ active: Bool) {
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            let opened = active && !self.appActive
+            self.appActive = active
+            guard opened, self.started, !self.paused else { return }
+            for slot in self.slots.values where slot.stoppedNotAnswering {
+                slot.stoppedNotAnswering = false
+                slot.failedSetupsInRow = 0
+                slot.backoffSeconds = 1
+                self.log.notice("Retichat opened: trying RNode '\(slot.name, privacy: .public)' again")
+                self.connect(slot: slot)
+            }
         }
     }
 
@@ -329,6 +362,7 @@ final class RNodeInterfaceCoordinator: NSObject, ObservableObject {
         slot.connecting = true
         slot.droppedAfterFailure = false
         slot.failureScheduledRetry = false
+        slot.failedSetupAction = nil
         log.info("Connecting to RNode '\(slot.name, privacy: .public)' (\(slot.peripheralUUID))")
         setStatus(.connecting, for: slot.id)
         if peripheral.state == .connected {
@@ -347,7 +381,7 @@ final class RNodeInterfaceCoordinator: NSObject, ObservableObject {
         slot.backoffSeconds = RNodeSlotRules.nextBackoff(after: slot.backoffSeconds)
         slot.pendingReconnect?.cancel()
         let work = DispatchWorkItem { [weak self, weak slot] in
-            guard let self = self, let slot = slot, self.started, !self.paused else { return }
+            guard let self = self, let slot = slot, self.started, !self.paused, !slot.stoppedNotAnswering else { return }
             // If we already have a peripheral we previously connected to, reuse it;
             // otherwise re-resolve via retrievePeripherals.
             if slot.peripheral == nil, let central = self.central, central.state == .poweredOn {
@@ -383,15 +417,21 @@ final class RNodeInterfaceCoordinator: NSObject, ObservableObject {
         let outcome = RNodeSlotRules.afterDisconnect(
             error: error != nil,
             droppedAfterFailure: slot.droppedAfterFailure,
-            failureScheduledRetry: slot.failureScheduledRetry
+            failureScheduledRetry: slot.failureScheduledRetry,
+            failedSetup: slot.failedSetupAction
         )
         slot.droppedAfterFailure = false
         slot.failureScheduledRetry = false
+        slot.failedSetupAction = nil
         // Let go for the background (pauseForBackground showed it idle):
         // nothing reconnects.
         if paused { return }
         setStatus(outcome.status, for: slot.id)
-        if started && outcome.scheduleBackoff {
+        if started && outcome.reconnectNow {
+            // iOS keeps the request and completes it when it can, waking the
+            // app if it is in the background; no timer is involved.
+            connect(slot: slot)
+        } else if started && outcome.scheduleBackoff {
             scheduleReconnect(slot: slot)
         }
     }
@@ -513,9 +553,17 @@ final class RNodeInterfaceCoordinator: NSObject, ObservableObject {
                     let err = self.lastFFIError() ?? "unknown error"
                     self.log.error("rns_rnode_iface_configure('\(name, privacy: .public)') failed: \(err, privacy: .public)")
                     self.deregisterInterface(slot: slot)
+                    slot.failedSetupsInRow += 1
+                    let action = RNodeSlotRules.afterFailedSetup(failuresInRow: slot.failedSetupsInRow, appActive: self.appActive)
+                    slot.failedSetupAction = action
+                    if action == .stop {
+                        slot.stoppedNotAnswering = true
+                        self.log.warning("RNode '\(name, privacy: .public)' did not answer \(slot.failedSetupsInRow) setups in a row; stopped until Retichat is opened")
+                    }
                     self.dropAfterFailure(slot: slot, peripheral: slot.peripheral)
                     return
                 }
+                slot.failedSetupsInRow = 0
                 slot.backoffSeconds = 1
                 self.setStatus(.ready, for: slot.id)
                 self.log.info("RNode interface '\(name, privacy: .public)' configured and ready")
